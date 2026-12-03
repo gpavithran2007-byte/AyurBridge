@@ -225,7 +225,7 @@ export default function StudentProfilePage() {
             </div>
             <div>
               <h1 className="font-bold text-xl">
-                Ayur<span className="text-emerald-400">Bridge</span>
+                Hire<span className="text-emerald-400">Mesh</span>
               </h1>
               <p className="text-[10px] text-slate-500 uppercase tracking-widest">
                 Student Profile

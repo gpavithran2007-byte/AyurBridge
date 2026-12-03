@@ -10,9 +10,11 @@ import {
   Trash2,
   Send,
   CheckCircle2,
+  CalendarDays,
 } from "lucide-react";
 
 import { supabase } from "../../../lib/supabase";
+import RoleGate from "../../components/RoleGate";
 
 type Skill = {
   id: string;
@@ -31,13 +33,50 @@ type RequiredSkill = {
   accept_higher_levels: boolean;
 };
 
+type ExistingSkillRow = {
+  id: string;
+  skill_id: string;
+  required_proficiency: number;
+  required_level: string | null;
+  accept_higher_levels: boolean;
+};
+
+/*
+ * Convert an ISO timestamp into the value shape a datetime-local
+ * input expects (YYYY-MM-DDTHH:mm) in the user's local time.
+ */
+function isoToLocalInput(iso?: string | null) {
+  if (!iso) return "";
+
+  const date = new Date(iso);
+
+  if (Number.isNaN(date.getTime())) return "";
+
+  const pad = (n: number) => String(n).padStart(2, "0");
+
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
+    date.getDate()
+  )}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export default function PostOpportunityPage() {
   const router = useRouter();
+
+  /*
+   * Edit mode: /industry/post?id=<uuid> loads an existing posting and
+   * turns the form into an editor. Read from window.location so the
+   * page stays statically renderable (no useSearchParams boundary).
+   */
+  const [editId, setEditId] = useState<string | null>(null);
+  const [loadingJob, setLoadingJob] = useState(false);
+  const [existingSkillRowIds, setExistingSkillRowIds] = useState<string[]>([]);
 
   const [title, setTitle] = useState("");
   const [company, setCompany] = useState("");
   const [location, setLocation] = useState("");
   const [type, setType] = useState("internship");
+  const [description, setDescription] = useState("");
+  const [deadline, setDeadline] = useState("");
 
   const [skills, setSkills] = useState<Skill[]>([]);
   const [requiredSkills, setRequiredSkills] = useState<RequiredSkill[]>([]);
@@ -60,10 +99,9 @@ export default function PostOpportunityPage() {
         .select("id, name, category")
         .order("name");
 
-    if (error) {
-     setError(`Could not load skills: ${error.message}`);
-    console.log("Supabase skills error:", error);
-    }else {
+      if (error) {
+        setError(`Could not load skills: ${error.message}`);
+      } else {
         setSkills(data || []);
       }
 
@@ -71,6 +109,85 @@ export default function PostOpportunityPage() {
     }
 
     loadSkills();
+  }, []);
+
+  /* Edit mode: load the opportunity and prefill the form */
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("id");
+
+    if (!id) return;
+
+    setEditId(id);
+    setLoadingJob(true);
+
+    (async () => {
+      try {
+        const { data: job, error: jobError } = await supabase
+          .from("opportunities")
+          .select(
+            "id, title, company, location, opportunity_type, description, application_deadline"
+          )
+          .eq("id", id)
+          .maybeSingle();
+
+        if (jobError) throw jobError;
+
+        if (!job) {
+          setError("That role no longer exists.");
+          setLoadingJob(false);
+          return;
+        }
+
+        setTitle(job.title);
+        setCompany(job.company);
+        setLocation(job.location || "");
+        setType(job.opportunity_type || "internship");
+        setDescription(job.description || "");
+        setDeadline(isoToLocalInput(job.application_deadline));
+
+        const { data: skillRows, error: skillsLoadError } = await supabase
+          .from("opportunity_skills")
+          .select(
+            "id, skill_id, required_proficiency, required_level, accept_higher_levels"
+          )
+          .eq("opportunity_id", id);
+
+        if (skillsLoadError) throw skillsLoadError;
+
+        const rows = (skillRows || []) as ExistingSkillRow[];
+        setExistingSkillRowIds(rows.map((row) => row.id));
+
+        /*
+         * Map stored rows back onto form state. The stored
+         * required_proficiency doubles as the importance weight (the
+         * matching engine's convention), so reuse it for both.
+         */
+        const prefilled: RequiredSkill[] = [];
+
+        for (const row of rows) {
+          const skill = skills.find((s) => s.id === row.skill_id);
+
+          prefilled.push({
+            skill_id: row.skill_id,
+            name: skill?.name || "Skill",
+            category: skill?.category || "",
+            proficiency: row.required_proficiency,
+            skill_level: (row.required_level || "intermediate") as Level,
+            accept_higher_levels: row.accept_higher_levels,
+          });
+        }
+
+        setRequiredSkills(prefilled);
+      } catch (err: any) {
+        console.error(err);
+        setError(err?.message || "Could not load the role for editing.");
+      } finally {
+        setLoadingJob(false);
+      }
+    })();
+    // skills intentionally omitted: prefill resolves names best-effort if
+    // the catalog is still loading, and categories are cosmetic only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* Add a skill to the job */
@@ -152,7 +269,7 @@ export default function PostOpportunityPage() {
     );
   }
 
-  /* Submit opportunity */
+  /* Submit opportunity (create or update) */
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
 
@@ -182,37 +299,90 @@ export default function PostOpportunityPage() {
       return;
     }
 
+    if (
+      deadline &&
+      new Date(deadline).getTime() < Date.now() - 60_000
+    ) {
+      setError("The application deadline must be in the future.");
+      return;
+    }
+
     setPosting(true);
 
     try {
-      /*
-       * STEP 1:
-       * Create the opportunity.
-       */
-      const { data: opportunity, error: opportunityError } = await supabase
-        .from("opportunities")
-        .insert({
-          title,
-          company,
-          location,
-          opportunity_type: type,
-        })
-        .select("id")
-        .single();
+      const session = (await supabase.auth.getSession()).data.session;
 
-      if (opportunityError || !opportunity) {
-        console.error(opportunityError);
+      if (!session?.user) {
         throw new Error(
-          opportunityError?.message || "Could not create opportunity."
+          "Your session expired. Refresh the page and sign in again."
         );
       }
 
+      const postedBy =
+        (session.user.user_metadata?.company as string | undefined) ||
+        company;
+
+      const payload = {
+        title,
+        company,
+        location,
+        opportunity_type: type,
+        description: description.trim() || null,
+        application_deadline: deadline
+          ? new Date(deadline).toISOString()
+          : null,
+      };
+
+      let opportunityId: string;
+
+      if (editId) {
+        /*
+         * UPDATE PATH — RLS (migration 005) only lets the poster
+         * company or an admin update the row.
+         */
+        const { error: updateError } = await supabase
+          .from("opportunities")
+          .update(payload)
+          .eq("id", editId);
+
+        if (updateError) {
+          console.error(updateError);
+          throw new Error(
+            updateError.message || "Could not update the role."
+          );
+        }
+
+        opportunityId = editId;
+      } else {
+        /*
+         * CREATE PATH
+         */
+        const { data: opportunity, error: opportunityError } = await supabase
+          .from("opportunities")
+          .insert({
+            ...payload,
+            posted_by: postedBy,
+          })
+          .select("id")
+          .single();
+
+        if (opportunityError || !opportunity) {
+          console.error(opportunityError);
+          throw new Error(
+            opportunityError?.message || "Could not create opportunity."
+          );
+        }
+
+        opportunityId = opportunity.id;
+      }
+
       /*
-       * STEP 2:
-       * Connect the opportunity with its required skills.
+       * Sync required skills. Insert the new set FIRST and delete the old
+       * rows afterwards — if the insert fails the original requirements
+       * stay intact (no window where the role has no skills).
        */
       const skillRows = requiredSkills.map((skill) => ({
-        opportunity_id: opportunity.id,
+        opportunity_id: opportunityId,
         skill_id: skill.skill_id,
         required_proficiency: skill.proficiency,
         required_level: skill.skill_level,
@@ -224,29 +394,47 @@ export default function PostOpportunityPage() {
         .from("opportunity_skills")
         .insert(skillRows);
 
-      /*
-       * If inserting skills fails, remove the opportunity
-       * so we don't leave an incomplete job behind.
-       */
       if (skillsError) {
+        // In create mode roll the whole posting back so no broken role stays.
+        if (!editId) {
+          await supabase
+            .from("opportunities")
+            .delete()
+            .eq("id", opportunityId);
+        }
+
         console.error(skillsError);
-
-        await supabase
-          .from("opportunities")
-          .delete()
-          .eq("id", opportunity.id);
-
         throw new Error(
           skillsError.message || "Could not save required skills."
         );
       }
 
-      setSuccess("Opportunity posted successfully!");
+      // Replace the previous requirement rows (edit mode only).
+      if (editId && existingSkillRowIds.length > 0) {
+        const { error: cleanupError } = await supabase
+          .from("opportunity_skills")
+          .delete()
+          .in("id", existingSkillRowIds);
 
-      /*
-       * Give the success message a moment,
-       * then return to Industry Dashboard.
-       */
+        if (cleanupError) {
+          console.error(cleanupError);
+          // Non-fatal: duplicates resolve to the newest rows client-side,
+          // but surface it so the partner can refresh and re-save.
+          setError(
+            "Saved, but an old requirement row could not be removed. Re-save this role to clean it up."
+          );
+          setSuccess("Opportunity updated.");
+          setPosting(false);
+          return;
+        }
+      }
+
+      setSuccess(
+        editId
+          ? "Opportunity updated successfully!"
+          : "Opportunity posted successfully!"
+      );
+
       setTimeout(() => {
         router.push("/industry");
       }, 1200);
@@ -256,7 +444,13 @@ export default function PostOpportunityPage() {
     }
   }
 
+  const heading = editId ? "Edit Opportunity" : "Post a New Opportunity";
+
   return (
+    <RoleGate
+      allowed={["industry"]}
+      portalLabel="industry"
+    >
     <main className="min-h-screen bg-slate-950 text-slate-100">
 
       {/* Header */}
@@ -270,11 +464,11 @@ export default function PostOpportunityPage() {
 
             <div>
               <h1 className="font-bold text-xl">
-                Ayur<span className="text-emerald-400">Bridge</span>
+                Hire<span className="text-emerald-400">Mesh</span>
               </h1>
 
               <p className="text-[10px] text-slate-500 uppercase tracking-widest">
-                Industry Portal • SIH 26044
+                Industry Portal
               </p>
             </div>
           </div>
@@ -300,7 +494,7 @@ export default function PostOpportunityPage() {
           </p>
 
           <h2 className="text-3xl font-bold mt-2">
-            Post a New Opportunity
+            {heading}
           </h2>
 
           <p className="text-slate-400 mt-2">
@@ -309,6 +503,11 @@ export default function PostOpportunityPage() {
           </p>
         </div>
 
+        {loadingJob ? (
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-10 text-center text-slate-400">
+            Loading role for editing...
+          </div>
+        ) : (
         <form onSubmit={handleSubmit}>
 
           {/* Basic Details */}
@@ -389,6 +588,47 @@ export default function PostOpportunityPage() {
                   <option value="job">Full-time Job</option>
                   <option value="research">Research</option>
                 </select>
+              </div>
+
+              {/* Deadline */}
+              <div>
+                <label className="text-sm font-medium text-slate-300 flex items-center gap-2">
+                  <CalendarDays className="h-4 w-4 text-emerald-400" />
+                  Application Deadline{" "}
+                  <span className="text-xs text-slate-500 font-normal">
+                    (optional)
+                  </span>
+                </label>
+
+                <input
+                  type="datetime-local"
+                  value={deadline}
+                  onChange={(e) => setDeadline(e.target.value)}
+                  className="mt-2 w-full rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 text-sm outline-none focus:border-emerald-500 [color-scheme:dark]"
+                />
+
+                <p className="text-[11px] text-slate-500 mt-1.5">
+                  Students cannot apply after this moment. Leave empty for an
+                  always-open role.
+                </p>
+              </div>
+
+              {/* Description */}
+              <div className="md:col-span-2">
+                <label className="text-sm font-medium text-slate-300">
+                  Role Description{" "}
+                  <span className="text-xs text-slate-500 font-normal">
+                    (optional)
+                  </span>
+                </label>
+
+                <textarea
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  rows={4}
+                  placeholder="What the student will work on, expectations, stipend, perks..."
+                  className="mt-2 w-full rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 text-sm outline-none focus:border-emerald-500 resize-y"
+                />
               </div>
 
             </div>
@@ -627,16 +867,22 @@ export default function PostOpportunityPage() {
               <Send className="h-4 w-4" />
 
               {posting
-                ? "Posting..."
-                : "Post Opportunity"}
+                ? editId
+                  ? "Saving..."
+                  : "Posting..."
+                : editId
+                  ? "Save Changes"
+                  : "Post Opportunity"}
 
             </button>
 
           </div>
 
         </form>
+        )}
 
       </div>
     </main>
+    </RoleGate>
   );
 }

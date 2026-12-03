@@ -1,26 +1,169 @@
 import { NextResponse } from "next/server";
+import { requireApiUser, rateLimit } from "../../../lib/auth";
 
-const allowedLevels = ["beginner", "intermediate", "advanced"];
+/*
+ * Canonical skill levels. Must stay in sync with the Level type in
+ * app/student/assessments/page.tsx and the values written by the
+ * industry post form.
+ */
+const allowedLevels = [
+  "beginner",
+  "intermediate",
+  "advanced",
+  "expert",
+];
+
+const levelDescriptions: Record<string, string> = {
+  beginner:
+    "Foundation level. Test basic terminology, syntax, fundamental concepts, and simple understanding.",
+  intermediate:
+    "Core concepts level. Test understanding and straightforward application of fundamental concepts.",
+  advanced:
+    "Practical application level. Test code interpretation, debugging, practical usage, and problem solving.",
+  expert:
+    "Complex application level. Test advanced reasoning, optimization, edge cases, and challenging practical problems.",
+};
+
+const allowedSkills = [
+  "Data Structures & Algorithms",
+  "DBMS / SQL",
+  "Java",
+  "Python",
+  "C++",
+  "Web Development",
+  "HTML/CSS",
+];
+
+type JsonRecord = Record<string, unknown>;
+
+type AssessmentQuestion = {
+  question: string;
+  options: [string, string, string, string];
+  answer: number;
+  explanation: string;
+};
+
+function isRecord(value: unknown): value is JsonRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "";
+}
+
+function getGeneratedText(payload: unknown): string | null {
+  if (!isRecord(payload) || !Array.isArray(payload.candidates)) return null;
+
+  const candidate = payload.candidates[0];
+  if (!isRecord(candidate) || !isRecord(candidate.content)) return null;
+
+  const { parts } = candidate.content;
+  if (!Array.isArray(parts) || !isRecord(parts[0])) return null;
+
+  const { text } = parts[0];
+  return typeof text === "string" && text.trim() ? text : null;
+}
+
+function getQuestions(payload: unknown): AssessmentQuestion[] | null {
+  if (!isRecord(payload) || !Array.isArray(payload.questions)) return null;
+  if (payload.questions.length !== 10) return null;
+
+  const questions: AssessmentQuestion[] = [];
+
+  for (const item of payload.questions) {
+    if (!isRecord(item) || !Array.isArray(item.options) || item.options.length !== 4) {
+      return null;
+    }
+
+    const { question, options, answer, explanation } = item;
+    if (
+      typeof question !== "string" ||
+      !question.trim() ||
+      !options.every((option) => typeof option === "string" && option.trim()) ||
+      typeof answer !== "number" ||
+      !Number.isInteger(answer) ||
+      answer < 0 ||
+      answer > 3 ||
+      typeof explanation !== "string" ||
+      !explanation.trim()
+    ) {
+      return null;
+    }
+
+    questions.push({
+      question,
+      options: [options[0] as string, options[1] as string, options[2] as string, options[3] as string],
+      answer,
+      explanation,
+    });
+  }
+
+  return questions;
+}
 
 export async function POST(request: Request) {
   try {
+    /*
+     * Only authenticated students may generate assessments, and each
+     * account is rate-limited to protect the Gemini quota.
+     */
+    const gate = await requireApiUser(request, ["student"]);
+
+    if (!gate.ok) {
+      return NextResponse.json(
+        { error: gate.message },
+        { status: gate.status }
+      );
+    }
+
+    const rate = rateLimit(`gemini:${gate.userId}`, 10, 10 * 60 * 1000);
+
+    if (!rate.allowed) {
+      return NextResponse.json(
+        {
+          error: `Too many assessments generated. Try again in ${rate.retryAfterSeconds} seconds.`,
+        },
+        {
+          status: 429,
+          headers: {
+            "Retry-After": String(rate.retryAfterSeconds),
+          },
+        }
+      );
+    }
+
     const apiKey = process.env.GEMINI_API_KEY;
 
     if (!apiKey) {
       return NextResponse.json(
-        { error: "GEMINI_API_KEY is not configured." },
+        {
+          error:
+            "GEMINI_API_KEY is not configured. Check your .env.local file and restart the dev server.",
+        },
         { status: 500 }
       );
     }
 
-    const body = await request.json();
+    const body: unknown = await request.json();
 
-    const skill = String(body.skill || "").trim();
-    const level = String(body.level || "").toLowerCase().trim();
+    if (!isRecord(body)) {
+      return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
+    }
+
+    const skill = typeof body.skill === "string" ? body.skill.trim() : "";
+    const level =
+      typeof body.level === "string" ? body.level.toLowerCase().trim() : "";
 
     if (!skill) {
       return NextResponse.json(
         { error: "Skill is required." },
+        { status: 400 }
+      );
+    }
+
+    if (!allowedSkills.includes(skill)) {
+      return NextResponse.json(
+        { error: "This skill is not available for CSE assessments." },
         { status: 400 }
       );
     }
@@ -33,14 +176,24 @@ export async function POST(request: Request) {
     }
 
     const prompt = `
-You are an expert technical assessment generator.
+You are an expert Computer Science technical assessment generator.
 
-Generate EXACTLY 10 multiple-choice questions for:
+Generate EXACTLY 10 multiple-choice questions.
 
-Skill: ${skill}
-Difficulty: ${level}
+SKILL:
+${skill}
 
-Rules:
+ASSESSMENT LEVEL:
+${level}
+
+LEVEL DESCRIPTION:
+${levelDescriptions[level]}
+
+This is a COMPUTER SCIENCE assessment.
+
+Generate questions ONLY about the selected skill.
+
+QUESTION REQUIREMENTS:
 - Exactly 10 questions.
 - Every question must be relevant to ${skill}.
 - Difficulty must strictly match ${level}.
@@ -49,10 +202,36 @@ Rules:
 - Do not repeat questions.
 - Avoid ambiguous questions.
 - Do not use trick questions.
-- Questions should test actual understanding, not only memorization.
-- Return JSON only.
-- Do not include markdown.
-- Do not include explanations.
+- Test actual understanding rather than only memorization.
+- Use practical scenarios where appropriate.
+- For programming skills, include code/output/debugging questions where appropriate.
+- Do not make all questions definition-based.
+- Each question needs a concise educational explanation.
+
+Do not generate questions about unrelated academic subjects.
+
+For DSA:
+Include algorithms, data structures, complexity, problem solving, and practical reasoning.
+
+For DBMS / SQL:
+Include SQL, relational concepts, queries, normalization, transactions, indexing, and database reasoning.
+
+For Java:
+Include Java syntax, OOP, collections, exceptions, code behavior, and practical programming.
+
+For Python:
+Include Python syntax, data structures, functions, OOP, code behavior, debugging, and practical programming.
+
+For C++:
+Include C++ syntax, OOP, STL, memory concepts, code behavior, debugging, and practical programming.
+
+For Web Development:
+Include frontend/backend concepts, HTTP, APIs, web architecture, client-server concepts, and practical web development.
+
+For HTML/CSS:
+Include HTML structure, semantic HTML, forms, CSS selectors, layout, Flexbox, Grid, responsive design, and practical frontend concepts.
+
+Return JSON ONLY.
 
 Return exactly this structure:
 
@@ -66,59 +245,141 @@ Return exactly this structure:
         "Option C",
         "Option D"
       ],
-      "answer": 0
+      "answer": 0,
+      "explanation": "Why this answer is correct."
     }
   ]
 }
 
-The answer value must be the zero-based index of the correct option.
+ANSWER RULES:
+- answer must be a zero-based integer.
+- 0 = first option
+- 1 = second option
+- 2 = third option
+- 3 = fourth option
+
+EXPLANATION RULES:
+- Keep explanations concise.
+- Explain why the correct answer is correct.
+- Explain the relevant Computer Science concept.
 `;
 
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [{ text: prompt }],
-            },
-          ],
-          generationConfig: {
-            temperature: 0.7,
-            responseMimeType: "application/json",
+    // Give Gemini a reasonable time limit.
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+
+    let response: Response;
+
+    try {
+      const model = process.env.GEMINI_MODEL || "gemini-3.6-flash";
+
+      response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
           },
-        }),
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [{ text: prompt }],
+              },
+            ],
+            generationConfig: {
+              temperature: 0.7,
+              responseMimeType: "application/json",
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+    } catch (error: unknown) {
+      if (error instanceof Error && error.name === "AbortError") {
+        return NextResponse.json(
+          {
+            error:
+              "Gemini took too long to respond. Please try starting the assessment again.",
+          },
+          { status: 504 }
+        );
       }
-    );
+
+      console.error("Gemini request error:", error);
+
+      return NextResponse.json(
+        {
+          error:
+            "Could not connect to the Gemini API. Check your internet connection and API configuration.",
+        },
+        { status: 502 }
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    // Read the response once.
+    const responseText = await response.text();
 
     if (!response.ok) {
-      const errorText = await response.text();
+      console.error("Gemini API error:", {
+        status: response.status,
+        statusText: response.statusText,
+        body: responseText,
+      });
 
-      console.error("Gemini API error:", errorText);
+      let geminiMessage = "";
+
+      try {
+        const errorData: unknown = JSON.parse(responseText);
+        if (isRecord(errorData) && isRecord(errorData.error)) {
+          const { message, status } = errorData.error;
+          geminiMessage =
+            typeof message === "string"
+              ? message
+              : typeof status === "string"
+                ? status
+                : "";
+        }
+      } catch {
+        // Ignore invalid error JSON.
+      }
 
       return NextResponse.json(
-        { error: "AI question generation failed." },
+        {
+          error: `Gemini API error (${response.status})${
+            geminiMessage ? `: ${geminiMessage}` : "."
+          }`,
+        },
         { status: 500 }
       );
     }
 
-    const data = await response.json();
+    let data: unknown;
 
-    const generatedText =
-      data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    try {
+      data = JSON.parse(responseText);
+    } catch {
+      console.error("Gemini returned non-JSON response:", responseText);
+
+      return NextResponse.json(
+        { error: "Gemini returned an invalid API response." },
+        { status: 500 }
+      );
+    }
+
+    const generatedText = getGeneratedText(data);
 
     if (!generatedText) {
+      console.error("Gemini response:", data);
+
       return NextResponse.json(
-        { error: "AI returned an empty response." },
+        { error: "Gemini returned an empty response." },
         { status: 500 }
       );
     }
 
-    let parsed;
+    let parsed: unknown;
 
     try {
       parsed = JSON.parse(generatedText);
@@ -126,52 +387,36 @@ The answer value must be the zero-based index of the correct option.
       console.error("Invalid AI JSON:", generatedText);
 
       return NextResponse.json(
-        { error: "AI returned invalid question data." },
+        { error: "Gemini returned invalid question data." },
         { status: 500 }
       );
     }
 
-    if (
-      !parsed.questions ||
-      !Array.isArray(parsed.questions) ||
-      parsed.questions.length !== 10
-    ) {
-      return NextResponse.json(
-        { error: "AI did not generate exactly 10 questions." },
-        { status: 500 }
-      );
-    }
+    const questions = getQuestions(parsed);
 
-    const validQuestions = parsed.questions.every(
-      (question: any) =>
-        typeof question.question === "string" &&
-        Array.isArray(question.options) &&
-        question.options.length === 4 &&
-        question.options.every(
-          (option: any) => typeof option === "string"
-        ) &&
-        Number.isInteger(question.answer) &&
-        question.answer >= 0 &&
-        question.answer <= 3
-    );
+    if (!questions) {
+      console.error("Invalid generated questions:", parsed);
 
-    if (!validQuestions) {
       return NextResponse.json(
-        { error: "AI generated an invalid question format." },
+        { error: "Gemini generated an invalid question format." },
         { status: 500 }
       );
     }
 
     return NextResponse.json({
-      questions: parsed.questions,
+      questions,
       skill,
       level,
     });
-  } catch (error) {
+  } catch (error: unknown) {
     console.error("Assessment generation error:", error);
 
     return NextResponse.json(
-      { error: "Something went wrong while generating the assessment." },
+      {
+        error:
+          errorMessage(error) ||
+          "Something went wrong while generating the assessment.",
+      },
       { status: 500 }
     );
   }

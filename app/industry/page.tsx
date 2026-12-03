@@ -6,15 +6,22 @@ import {
   Building2,
   Users,
   BriefcaseBusiness,
-  Trophy,
   Plus,
   CheckCircle2,
   ArrowUpRight,
   RefreshCw,
   LogOut,
+  Trash2,
   X,
 } from "lucide-react";
 import { supabase } from "../../lib/supabase";
+import RoleGate from "../components/RoleGate";
+import {
+  displayStatus,
+  isDecidedStatus,
+  normalizeStatus,
+  statusClassName,
+} from "../../lib/pipeline";
 
 type Opportunity = {
   id: string;
@@ -23,6 +30,8 @@ type Opportunity = {
   location: string;
   opportunity_type: string;
   created_at?: string;
+  posted_by?: string | null;
+  application_deadline?: string | null;
 };
 
 type Application = {
@@ -31,7 +40,21 @@ type Application = {
   student_id: string;
   match_score: number | null;
   status: string | null;
+  recruiter_note?: string | null;
+  faculty_endorsed?: boolean | null;
+  status_updated_at?: string | null;
 };
+
+type DecisionAction = "shortlisted" | "rejected" | "hired";
+
+const APPLICANT_GROUPS = [
+  { key: "pending", label: "Pending" },
+  { key: "shortlisted", label: "Shortlisted" },
+  { key: "decided", label: "Decided" },
+  { key: "all", label: "All" },
+] as const;
+
+type ApplicantGroup = (typeof APPLICANT_GROUPS)[number]["key"];
 
 type Student = {
   id: string;
@@ -61,6 +84,27 @@ export default function IndustryPage() {
     useState<Opportunity | null>(null);
 
   const [loggingOut, setLoggingOut] = useState(false);
+
+  // Applicant decision state
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [noteFor, setNoteFor] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<DecisionAction | null>(
+    null
+  );
+  const [noteText, setNoteText] = useState("");
+  const [actionError, setActionError] = useState("");
+
+  // Role deletion state
+  const [deletingRoleId, setDeletingRoleId] = useState<string | null>(null);
+
+  // Ownership ("My posts" vs "All roles") and applicant modal filters.
+  const [ownershipFilter, setOwnershipFilter] = useState<"mine" | "all">(
+    "all"
+  );
+  const [myCompany, setMyCompany] = useState("");
+  const [applicantFilter, setApplicantFilter] = useState<ApplicantGroup>(
+    "pending"
+  );
 
 useEffect(() => {
   loadIndustryData();
@@ -101,13 +145,19 @@ useEffect(() => {
       } = await supabase
         .from("opportunities")
         .select(
-          "id, title, company, location, opportunity_type, created_at"
+          "id, title, company, location, opportunity_type, created_at, posted_by, application_deadline"
         )
         .order("created_at", { ascending: false });
 
       if (opportunityError) {
         throw opportunityError;
       }
+
+      // Who am I? Used to scope "My posts" (ownership via company).
+      const { data: userData } = await supabase.auth.getUser();
+      setMyCompany(
+        (userData.user?.user_metadata?.company as string | undefined) || ""
+      );
 
       const loadedOpportunities = opportunityData || [];
       setOpportunities(loadedOpportunities);
@@ -133,7 +183,7 @@ useEffect(() => {
       } = await supabase
         .from("applications")
         .select(
-          "id, opportunity_id, student_id, match_score, status"
+          "id, opportunity_id, student_id, match_score, status, recruiter_note, faculty_endorsed, status_updated_at"
         )
         .in("opportunity_id", opportunityIds);
 
@@ -189,32 +239,77 @@ useEffect(() => {
     }
   }
 
+  /*
+   * Applications a recruiter can act on: withdrawn ones are hidden —
+   * a student who withdrew disappears from the pipeline entirely.
+   */
+  const visibleApplications = useMemo(
+    () =>
+      applications.filter(
+        (application) =>
+          normalizeStatus(application.status) !== "withdrawn"
+      ),
+    [applications]
+  );
+
+  /* Roles owned by this partner (matched on company metadata/name). */
+  const myOpportunities = useMemo(() => {
+    if (!myCompany) return [];
+
+    return opportunities.filter(
+      (opportunity) =>
+        opportunity.posted_by === myCompany ||
+        opportunity.company === myCompany
+    );
+  }, [opportunities, myCompany]);
+
+  const scopedOpportunities = useMemo(
+    () =>
+      ownershipFilter === "mine"
+        ? myOpportunities
+        : opportunities,
+    [ownershipFilter, myOpportunities, opportunities]
+  );
+
+  const scopedOpportunityIds = useMemo(
+    () => new Set(scopedOpportunities.map((item) => item.id)),
+    [scopedOpportunities]
+  );
+
+  const scopedApplications = useMemo(
+    () =>
+      visibleApplications.filter((application) =>
+        scopedOpportunityIds.has(application.opportunity_id)
+      ),
+    [visibleApplications, scopedOpportunityIds]
+  );
+
   // ---------------------------------------------------------
   // APPLICANTS WITH STUDENT DETAILS
   // ---------------------------------------------------------
 
   const applicants = useMemo<Applicant[]>(() => {
-    return applications.map((application) => ({
+    return scopedApplications.map((application) => ({
       ...application,
       student:
         students.find(
           (student) => student.id === application.student_id
         ) || null,
     }));
-  }, [applications, students]);
+  }, [scopedApplications, students]);
 
   // ---------------------------------------------------------
-  // TOTAL APPLICANTS
+  // TOTAL APPLICANTS (scoped to the visible role tab)
   // ---------------------------------------------------------
 
-  const totalApplicants = applications.length;
+  const totalApplicants = scopedApplications.length;
 
   // ---------------------------------------------------------
   // AVERAGE MATCH
   // ---------------------------------------------------------
 
   const averageMatch = useMemo(() => {
-    const validScores = applications
+    const validScores = scopedApplications
       .map((application) => application.match_score)
       .filter(
         (score): score is number =>
@@ -231,25 +326,59 @@ useEffect(() => {
         0
       ) / validScores.length
     );
-  }, [applications]);
+  }, [scopedApplications]);
 
   // ---------------------------------------------------------
-  // APPLICANTS FOR A SPECIFIC ROLE
+  // APPLICANTS FOR A SPECIFIC ROLE (optionally by status group)
   // ---------------------------------------------------------
+
+  function statusInGroup(
+    status: string | null,
+    group: ApplicantGroup
+  ) {
+    const normalized = normalizeStatus(status);
+
+    if (group === "pending") {
+      return (
+        normalized === "applied" || normalized === "mentor_endorsed"
+      );
+    }
+
+    if (group === "shortlisted") {
+      return normalized === "shortlisted";
+    }
+
+    if (group === "decided") {
+      return normalized === "hired" || normalized === "rejected";
+    }
+
+    return true;
+  }
 
   function getApplicantsForOpportunity(
-    opportunityId: string
+    opportunityId: string,
+    group: ApplicantGroup = "all"
   ) {
     return applicants
       .filter(
         (application) =>
-          application.opportunity_id === opportunityId
+          application.opportunity_id === opportunityId &&
+          statusInGroup(application.status, group)
       )
       .sort(
         (a, b) =>
           (b.match_score || 0) -
           (a.match_score || 0)
       );
+  }
+
+  // ---------------------------------------------------------
+  // OPEN THE APPLICANTS MODAL (resets its status tab)
+  // ---------------------------------------------------------
+
+  function openApplicants(opportunity: Opportunity) {
+    setSelectedOpportunity(opportunity);
+    setApplicantFilter("pending");
   }
 
   // ---------------------------------------------------------
@@ -262,11 +391,311 @@ useEffect(() => {
     try {
       await supabase.auth.signOut();
     } finally {
-      window.location.href = "/login";
+      // The unified login lives at "/"; /login just redirects there.
+      window.location.href = "/";
     }
   }
 
+  // ---------------------------------------------------------
+  // APPLICANT DECISIONS
+  // ---------------------------------------------------------
+
+  function applicationKey(application: Application) {
+    return `${application.student_id}:${application.opportunity_id}`;
+  }
+
+  function openDecision(
+    application: Application,
+    action: DecisionAction
+  ) {
+    setNoteFor(applicationKey(application));
+    setPendingAction(action);
+    setNoteText(application.recruiter_note || "");
+    setActionError("");
+  }
+
+  function cancelDecision() {
+    setNoteFor(null);
+    setPendingAction(null);
+    setNoteText("");
+    setActionError("");
+  }
+
+  async function confirmDecision(application: Application) {
+    if (!pendingAction) return;
+
+    const nextStatus = pendingAction;
+    const note = noteText.trim().slice(0, 280) || null;
+    const statusUpdatedAt = new Date().toISOString();
+
+    setActionBusy(applicationKey(application));
+    setActionError("");
+
+    try {
+      const { error: updateError } = await supabase
+        .from("applications")
+        .update({
+          status: nextStatus,
+          recruiter_note: note,
+          status_updated_at: statusUpdatedAt,
+        })
+        .eq("student_id", application.student_id)
+        .eq("opportunity_id", application.opportunity_id);
+
+      if (updateError) {
+        throw updateError;
+      }
+
+      setApplications((current) =>
+        current.map((item) =>
+          item.student_id === application.student_id &&
+          item.opportunity_id === application.opportunity_id
+            ? {
+                ...item,
+                status: nextStatus,
+                recruiter_note: note,
+                status_updated_at: statusUpdatedAt,
+              }
+            : item
+        )
+      );
+
+      cancelDecision();
+    } catch (err: any) {
+      console.error(err);
+      setActionError(err?.message || "Could not update the applicant.");
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
+  async function clearRecruiterNote(application: Application) {
+    setActionBusy(applicationKey(application));
+    setActionError("");
+
+    try {
+      const { error: updateError } = await supabase
+        .from("applications")
+        .update({ recruiter_note: null })
+        .eq("student_id", application.student_id)
+        .eq("opportunity_id", application.opportunity_id);
+
+      if (updateError) {
+        throw updateError;
+      }
+
+      setApplications((current) =>
+        current.map((item) =>
+          item.student_id === application.student_id &&
+          item.opportunity_id === application.opportunity_id
+            ? { ...item, recruiter_note: null }
+            : item
+        )
+      );
+      setNoteText("");
+    } catch (err: any) {
+      console.error(err);
+      setActionError(err?.message || "Could not clear the recruiter note.");
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
+  async function resetDecision(application: Application) {
+    setActionBusy(applicationKey(application));
+    setActionError("");
+
+    try {
+      const { error: updateError } = await supabase
+        .from("applications")
+        .update({ status: "applied", recruiter_note: null })
+        .eq("student_id", application.student_id)
+        .eq("opportunity_id", application.opportunity_id);
+
+      if (updateError) {
+        throw updateError;
+      }
+
+      setApplications((current) =>
+        current.map((item) =>
+          item.student_id === application.student_id &&
+          item.opportunity_id === application.opportunity_id
+            ? { ...item, status: "applied", recruiter_note: null }
+            : item
+        )
+      );
+    } catch (err: any) {
+      console.error(err);
+      setActionError(err?.message || "Could not reset the applicant.");
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
+  // ---------------------------------------------------------
+  // DELETE ROLE
+  // ---------------------------------------------------------
+
+  async function deleteOpportunity(opportunity: Opportunity) {
+    const confirmed = window.confirm(
+      `Delete "${opportunity.title}"? All of its applications will be removed. This cannot be undone.`
+    );
+
+    if (!confirmed) return;
+
+    setDeletingRoleId(opportunity.id);
+    setLoadError("");
+
+    try {
+      const { error: deleteError } = await supabase
+        .from("opportunities")
+        .delete()
+        .eq("id", opportunity.id);
+
+      if (deleteError) {
+        throw deleteError;
+      }
+
+      setOpportunities((current) =>
+        current.filter((item) => item.id !== opportunity.id)
+      );
+      setApplications((current) =>
+        current.filter(
+          (item) => item.opportunity_id !== opportunity.id
+        )
+      );
+
+      if (selectedOpportunity?.id === opportunity.id) {
+        setSelectedOpportunity(null);
+      }
+    } catch (err: any) {
+      console.error(err);
+      setLoadError(err?.message || "Could not delete the role.");
+    } finally {
+      setDeletingRoleId(null);
+    }
+  }
+
+  function decisionButtons(application: Application) {
+    const decided = isDecidedStatus(application.status);
+    const busy = actionBusy === applicationKey(application);
+    const noteOpen = noteFor === applicationKey(application);
+
+    return (
+      <div className="w-full mt-3">
+        {decided ? (
+          <button
+            type="button"
+            onClick={() => resetDecision(application)}
+            disabled={busy}
+            className="text-xs text-slate-400 hover:text-white border border-slate-700 hover:border-slate-500 px-3 py-1.5 rounded-lg transition disabled:opacity-50"
+          >
+            {busy ? "..." : "Undo decision"}
+          </button>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => openDecision(application, "shortlisted")}
+              disabled={busy}
+              className="text-xs px-3 py-1.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/20 transition disabled:opacity-50"
+            >
+              Shortlist
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openDecision(application, "hired")}
+              disabled={busy}
+              className="text-xs px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20 transition disabled:opacity-50"
+            >
+              Hire
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openDecision(application, "rejected")}
+              disabled={busy}
+              className="text-xs px-3 py-1.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 hover:bg-red-500/20 transition disabled:opacity-50"
+            >
+              Reject
+            </button>
+          </div>
+        )}
+
+        {noteOpen && pendingAction && (
+          <div className="mt-3 bg-slate-900 border border-slate-700 rounded-xl p-3">
+            <p className="text-xs font-semibold text-slate-300">
+              {pendingAction === "shortlisted" &&
+                "Shortlist with an optional note"}
+              {pendingAction === "hired" && "Hire with an optional note"}
+              {pendingAction === "rejected" &&
+                "Reject with an optional note"}
+            </p>
+
+            <textarea
+              value={noteText}
+              onChange={(event) => setNoteText(event.target.value)}
+              maxLength={280}
+              rows={2}
+              placeholder="Visible to the student (optional)"
+              className="w-full mt-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs outline-none focus:border-emerald-500/60 resize-none"
+            />
+
+            <div className="flex items-center justify-between mt-2">
+              <span className="text-[10px] text-slate-500">
+                {noteText.length}/280
+              </span>
+
+              {application.recruiter_note && (
+                <button
+                  type="button"
+                  onClick={() => clearRecruiterNote(application)}
+                  disabled={busy}
+                  className="flex items-center gap-1 text-[10px] text-slate-500 hover:text-red-300 transition disabled:opacity-50"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Clear note
+                </button>
+              )}
+
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={cancelDecision}
+                  className="text-xs px-3 py-1.5 rounded-lg text-slate-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => confirmDecision(application)}
+                  disabled={busy}
+                  className={`text-xs px-3 py-1.5 rounded-lg font-semibold disabled:opacity-50 ${
+                    pendingAction === "rejected"
+                      ? "bg-red-500 hover:bg-red-400 text-slate-950"
+                      : "bg-emerald-500 hover:bg-emerald-400 text-slate-950"
+                  }`}
+                >
+                  {busy
+                    ? "Saving..."
+                    : pendingAction === "shortlisted"
+                      ? "Confirm shortlist"
+                      : pendingAction === "hired"
+                        ? "Confirm hire"
+                        : "Confirm rejection"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
+    <RoleGate allowed={["industry"]} portalLabel="industry">
     <main className="min-h-screen bg-slate-950 text-slate-100">
 
       {/* =====================================================
@@ -284,14 +713,14 @@ useEffect(() => {
 
             <div>
               <h1 className="font-bold text-xl">
-                Ayur
+                Hire
                 <span className="text-emerald-400">
-                  Bridge
+                  Mesh
                 </span>
               </h1>
 
               <p className="text-[10px] text-slate-500 uppercase tracking-widest">
-                Industry Portal • SIH 26044
+                Industry Portal
               </p>
             </div>
 
@@ -452,14 +881,25 @@ useEffect(() => {
           </div>
 
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-            <Trophy className="h-5 w-5 text-emerald-400 mb-3" />
+            <CheckCircle2 className="h-5 w-5 text-emerald-400 mb-3" />
 
             <p className="text-2xl font-bold">
-              0
+              {
+                scopedApplications.filter((application) => {
+                  const normalized = normalizeStatus(
+                    application.status
+                  );
+
+                  return (
+                    normalized === "shortlisted" ||
+                    normalized === "hired"
+                  );
+                }).length
+              }
             </p>
 
             <p className="text-sm text-slate-500">
-              Challenges Hosted
+              Shortlisted / Hired
             </p>
           </div>
 
@@ -573,17 +1013,23 @@ useEffect(() => {
 
                       <div className="flex items-center justify-between mt-4 pt-4 border-t border-slate-800">
 
-                        <span className="text-xs text-emerald-400 bg-emerald-500/10 px-2 py-1 rounded-lg">
-                          {application.status ||
-                            "Applied"}
+                        <span
+                          className={`text-xs px-2 py-1 rounded-lg border ${statusClassName(
+                            application.status
+                          )}`}
+                        >
+                          {displayStatus(
+                            application.status,
+                            application.faculty_endorsed
+                          )}
                         </span>
 
                         <button
-                          onClick={() =>
-                            setSelectedOpportunity(
-                              opportunity || null
-                            )
-                          }
+                          onClick={() => {
+                            if (opportunity) {
+                              openApplicants(opportunity);
+                            }
+                          }}
                           className="text-xs text-emerald-400 hover:text-emerald-300 font-semibold"
                         >
                           View Role →
@@ -606,15 +1052,56 @@ useEffect(() => {
 
         <section id="roles">
 
-          <div className="mb-5">
-            <h3 className="text-xl font-bold">
-              Your Posted Opportunities
-            </h3>
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 mb-5">
+            <div>
+              <h3 className="text-xl font-bold">
+                Opportunities
+              </h3>
 
-            <p className="text-sm text-slate-500 mt-1">
-              Live opportunities and their applicants.
-            </p>
+              <p className="text-sm text-slate-500 mt-1">
+                Live roles and their applicants.
+              </p>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setOwnershipFilter("mine")}
+                className={`px-4 py-2 rounded-xl text-sm font-semibold border transition ${
+                  ownershipFilter === "mine"
+                    ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-400"
+                    : "bg-slate-950 border-slate-800 text-slate-400 hover:text-white"
+                }`}
+              >
+                My posts ({myOpportunities.length})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOwnershipFilter("all")}
+                className={`px-4 py-2 rounded-xl text-sm font-semibold border transition ${
+                  ownershipFilter === "all"
+                    ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-400"
+                    : "bg-slate-950 border-slate-800 text-slate-400 hover:text-white"
+                }`}
+              >
+                All roles ({opportunities.length})
+              </button>
+            </div>
           </div>
+
+          {ownershipFilter === "mine" &&
+            !loading &&
+            opportunities.length > 0 &&
+            myOpportunities.length === 0 && (
+              <div className="mb-5 bg-amber-500/5 border border-amber-500/20 rounded-2xl p-4 text-sm text-amber-300">
+                No roles matched your company account. Ownership is matched on
+                your account's <code>company</code> metadata — set it in
+                Supabase (Authentication → Users → Raw user metadata:{" "}
+                {`{"company": "YourCompany"}`}) or make sure the company
+                name matches your postings.
+              </div>
+            )}
 
           {loading && (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center text-slate-400">
@@ -624,7 +1111,7 @@ useEffect(() => {
 
           {!loading &&
             !loadError &&
-            opportunities.length === 0 && (
+            scopedOpportunities.length === 0 && (
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center">
 
                 <BriefcaseBusiness className="h-8 w-8 text-slate-600 mx-auto mb-3" />
@@ -642,11 +1129,11 @@ useEffect(() => {
             )}
 
           {!loading &&
-            opportunities.length > 0 && (
+            scopedOpportunities.length > 0 && (
 
               <div className="grid lg:grid-cols-3 gap-5">
 
-                {opportunities.map((opportunity) => {
+                {scopedOpportunities.map((opportunity) => {
 
                   const roleApplicants =
                     getApplicantsForOpportunity(
@@ -661,9 +1148,17 @@ useEffect(() => {
 
                       <div className="flex justify-between items-start">
 
-                        <span className="text-xs text-emerald-400 bg-emerald-500/10 px-2 py-1 rounded-lg">
-                          Active
-                        </span>
+                        {opportunity.application_deadline &&
+                        new Date(opportunity.application_deadline).getTime() <
+                          Date.now() ? (
+                          <span className="text-xs text-red-400 bg-red-500/10 px-2 py-1 rounded-lg">
+                            Closed
+                          </span>
+                        ) : (
+                          <span className="text-xs text-emerald-400 bg-emerald-500/10 px-2 py-1 rounded-lg">
+                            Active
+                          </span>
+                        )}
 
                         <ArrowUpRight className="h-4 w-4 text-slate-500" />
 
@@ -759,9 +1254,7 @@ useEffect(() => {
 
                       <button
                         onClick={() =>
-                          setSelectedOpportunity(
-                            opportunity
-                          )
+                          openApplicants(opportunity)
                         }
                         className="w-full mt-4 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 text-emerald-400 py-2.5 rounded-xl text-sm font-semibold"
                       >
@@ -776,7 +1269,23 @@ useEffect(() => {
                         }
                         className="w-full mt-2 bg-slate-800 hover:bg-slate-700 py-2.5 rounded-xl text-sm font-semibold"
                       >
-                        Manage Role
+                        Edit Role
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => deleteOpportunity(opportunity)}
+                        disabled={deletingRoleId === opportunity.id}
+                        className="w-full mt-2 bg-red-500/5 hover:bg-red-500/15 border border-red-500/20 text-red-300/80 hover:text-red-300 py-2.5 rounded-xl text-xs font-semibold transition disabled:opacity-50"
+                      >
+                        {deletingRoleId === opportunity.id ? (
+                          "Deleting..."
+                        ) : (
+                          <span className="flex items-center justify-center gap-2">
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete Role
+                          </span>
+                        )}
                       </button>
 
                     </div>
@@ -828,8 +1337,34 @@ useEffect(() => {
 
             <div className="p-5">
 
+              {/* Applicant status tabs */}
+              <div className="flex flex-wrap gap-2 mb-4">
+                {APPLICANT_GROUPS.map((group) => {
+                  const count = getApplicantsForOpportunity(
+                    selectedOpportunity.id,
+                    group.key
+                  ).length;
+
+                  return (
+                    <button
+                      key={group.key}
+                      type="button"
+                      onClick={() => setApplicantFilter(group.key)}
+                      className={`text-xs px-3 py-1.5 rounded-lg border transition ${
+                        applicantFilter === group.key
+                          ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-400"
+                          : "bg-slate-950 border-slate-800 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {group.label} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+
               {getApplicantsForOpportunity(
-                selectedOpportunity.id
+                selectedOpportunity.id,
+                applicantFilter
               ).length === 0 ? (
 
                 <div className="text-center py-10">
@@ -852,7 +1387,8 @@ useEffect(() => {
                 <div className="space-y-3">
 
                   {getApplicantsForOpportunity(
-                    selectedOpportunity.id
+                    selectedOpportunity.id,
+                    applicantFilter
                   ).map((application) => (
 
                     <div
@@ -898,14 +1434,28 @@ useEffect(() => {
                             Skill Match
                           </p>
 
-                          <span className="inline-block mt-2 text-xs text-emerald-400 bg-emerald-500/10 px-2 py-1 rounded-lg">
-                            {application.status ||
-                              "Applied"}
+                          <span
+                            className={`inline-block mt-2 text-xs px-2 py-1 rounded-lg border ${statusClassName(
+                              application.status
+                            )}`}
+                          >
+                            {displayStatus(
+                              application.status,
+                              application.faculty_endorsed
+                            )}
                           </span>
 
                         </div>
 
                       </div>
+
+                      {decisionButtons(application)}
+
+                      {actionError && (
+                        <p className="mt-2 text-xs text-red-300 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+                          {actionError}
+                        </p>
+                      )}
 
                     </div>
 
@@ -923,5 +1473,6 @@ useEffect(() => {
       )}
 
     </main>
+    </RoleGate>
   );
 }

@@ -20,6 +20,13 @@ import {
   BarChart3,
 } from "lucide-react";
 import { supabase } from "../../lib/supabase";
+import RoleGate from "../components/RoleGate";
+import {
+  displayStatus,
+  normalizeStatus,
+  statusClassName,
+  type ApplicationRecord,
+} from "../../lib/pipeline";
 
 type Student = {
   id: string;
@@ -60,26 +67,39 @@ type Assessment = {
   created_at?: string | null;
 };
 
+type FacultyApplication = ApplicationRecord & {
+  student_id: string;
+  opportunity_id: string;
+};
+
+type FacultyOpportunity = {
+  id: string;
+  title: string;
+  company: string;
+};
+
+// Sample faculty development programs. Replace with live data from
+// Supabase when faculty programs get their own table.
 const fdps = [
   {
-    title: "Advanced Herbal Extract Standardization",
-    organization: "Dabur Research & Development",
+    title: "Advanced Cloud Infrastructure & DevOps",
+    organization: "Industry R&D Partner",
     duration: "4 Weeks",
     mode: "On-site",
     funding: "Industry Sponsored",
     category: "Industrial Training",
   },
   {
-    title: "Clinical Research & GCP Compliance",
-    organization: "All India Institute of Ayurveda",
+    title: "Applied AI & Machine Learning Practices",
+    organization: "Institution Sponsored Program",
     duration: "2 Weeks",
     mode: "Hybrid",
     funding: "Institution Sponsored",
     category: "Faculty Development",
   },
   {
-    title: "Phytochemistry & HPLC Applications",
-    organization: "Charak Pharma R&D",
+    title: "Data Engineering & Analytics in Production",
+    organization: "Industry Data Platform Team",
     duration: "6 Weeks",
     mode: "On-site",
     funding: "Industry Sponsored",
@@ -87,16 +107,18 @@ const fdps = [
   },
 ];
 
+// Sample research RFPs. Replace with live data from Supabase when
+// research projects get their own table.
 const researchProjects = [
   {
-    title: "In-Vitro Stability Testing of Polyherbal Extracts",
-    company: "Dabur R&D Centre",
+    title: "Scalable Skill-Matching Algorithms for Campus Hiring",
+    company: "Industry R&D Centre",
     grant: "₹15,00,000",
     duration: "6 Months",
   },
   {
-    title: "Ayurvedic Formulation Standardization",
-    company: "Charak Pharma Research",
+    title: "Verifiable Credentialing for Student Skill Assessments",
+    company: "Industry Research Partner",
     grant: "₹10,00,000",
     duration: "5 Months",
   },
@@ -146,6 +168,20 @@ export default function FacultyPage() {
     null
   );
   const [search, setSearch] = useState("");
+
+  // Application endorsement state
+  const [facultyOpportunities, setFacultyOpportunities] = useState<
+    FacultyOpportunity[]
+  >([]);
+  const [facultyApplications, setFacultyApplications] = useState<
+    FacultyApplication[]
+  >([]);
+  const [endorseBusy, setEndorseBusy] = useState<string | null>(null);
+  const [endorseNoteOpen, setEndorseNoteOpen] = useState<string | null>(
+    null
+  );
+  const [endorseNoteText, setEndorseNoteText] = useState("");
+  const [endorseError, setEndorseError] = useState("");
 
   async function loadStudents() {
     setLoadingStudents(true);
@@ -214,7 +250,131 @@ export default function FacultyPage() {
 
   useEffect(() => {
     loadStudents();
+    loadApplications();
   }, []);
+
+  // Faculty can endorse applications; recruiters then see the endorsement.
+  async function loadApplications() {
+    try {
+      const [opportunitiesResult, applicationsResult] = await Promise.all([
+        supabase.from("opportunities").select("id,title,company"),
+        supabase
+          .from("applications")
+          .select(
+            "opportunity_id,student_id,status,faculty_endorsed,faculty_note"
+          )
+          .limit(1000),
+      ]);
+
+      if (opportunitiesResult.error) throw opportunitiesResult.error;
+
+      if (applicationsResult.error) {
+        console.warn(
+          "Applications could not be loaded:",
+          applicationsResult.error.message
+        );
+        setFacultyApplications([]);
+      } else {
+        setFacultyApplications(applicationsResult.data || []);
+      }
+
+      setFacultyOpportunities(opportunitiesResult.data || []);
+    } catch (err: any) {
+      console.warn("Application pipeline unavailable:", err?.message);
+    }
+  }
+
+  function facultyApplicationKey(application: FacultyApplication) {
+    return `${application.student_id}:${application.opportunity_id}`;
+  }
+
+  async function endorseApplication(
+    application: FacultyApplication,
+    note: string | null
+  ) {
+    setEndorseBusy(facultyApplicationKey(application));
+    setEndorseError("");
+
+    try {
+      const { error: updateError } = await supabase
+        .from("applications")
+        .update({
+          faculty_endorsed: true,
+          faculty_note: note,
+          status: "mentor_endorsed",
+        })
+        .eq("student_id", application.student_id)
+        .eq("opportunity_id", application.opportunity_id);
+
+      if (updateError) {
+        throw updateError;
+      }
+
+      setFacultyApplications((current) =>
+        current.map((item) =>
+          item.student_id === application.student_id &&
+          item.opportunity_id === application.opportunity_id
+            ? {
+                ...item,
+                faculty_endorsed: true,
+                faculty_note: note,
+                status: "mentor_endorsed",
+              }
+            : item
+        )
+      );
+
+      setEndorseNoteOpen(null);
+      setEndorseNoteText("");
+    } catch (err: any) {
+      console.error(err);
+      setEndorseError(err?.message || "Could not endorse the application.");
+    } finally {
+      setEndorseBusy(null);
+    }
+  }
+
+  async function undoEndorsement(application: FacultyApplication) {
+    setEndorseBusy(facultyApplicationKey(application));
+    setEndorseError("");
+
+    try {
+      const { error: updateError } = await supabase
+        .from("applications")
+        .update({
+          faculty_endorsed: false,
+          faculty_note: null,
+          status: "applied",
+        })
+        .eq("student_id", application.student_id)
+        .eq("opportunity_id", application.opportunity_id);
+
+      if (updateError) {
+        throw updateError;
+      }
+
+      setFacultyApplications((current) =>
+        current.map((item) =>
+          item.student_id === application.student_id &&
+          item.opportunity_id === application.opportunity_id
+            ? {
+                ...item,
+                faculty_endorsed: false,
+                faculty_note: null,
+                status: "applied",
+              }
+            : item
+        )
+      );
+    } catch (err: any) {
+      console.error(err);
+      setEndorseError(
+        err?.message || "Could not undo the endorsement."
+      );
+    } finally {
+      setEndorseBusy(null);
+    }
+  }
 
   const filteredStudents = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -293,6 +453,19 @@ export default function FacultyPage() {
         })
     : [];
 
+  const selectedStudentApplications = selectedStudent
+    ? facultyApplications
+        .filter(
+          (item) => item.student_id === selectedStudent.id
+        )
+        .map((item) => ({
+          ...item,
+          opportunity: facultyOpportunities.find(
+            (candidate) => candidate.id === item.opportunity_id
+          ),
+        }))
+    : [];
+
   const averageReadiness =
     students.length > 0
       ? Math.round(
@@ -309,6 +482,7 @@ export default function FacultyPage() {
   ).length;
 
   return (
+    <RoleGate allowed={["faculty"]} portalLabel="faculty">
     <main className="min-h-screen bg-slate-950 text-slate-100">
       {/* Header */}
       <header className="border-b border-slate-800 bg-slate-950/95 sticky top-0 z-20">
@@ -320,10 +494,10 @@ export default function FacultyPage() {
 
             <div>
               <h1 className="font-bold text-xl">
-                Ayur<span className="text-emerald-400">Bridge</span>
+                Hire<span className="text-emerald-400">Mesh</span>
               </h1>
               <p className="text-[10px] text-slate-500 uppercase tracking-widest">
-                Faculty Portal • SIH 26044
+                Faculty Portal
               </p>
             </div>
           </div>
@@ -369,7 +543,8 @@ export default function FacultyPage() {
               type="button"
               onClick={async () => {
                 await supabase.auth.signOut();
-                router.push("/login");
+                // The unified login lives at "/"; /login just redirects there.
+                router.push("/");
               }}
               className="hover:text-white transition"
             >
@@ -773,6 +948,158 @@ export default function FacultyPage() {
                   </div>
                 )}
               </div>
+
+              {/* Applications & endorsement */}
+              <div className="mt-7">
+                <div>
+                  <h4 className="text-lg font-bold">
+                    Applications & Endorsement
+                  </h4>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Endorse this student's applications to strengthen their
+                    candidacy with recruiters.
+                  </p>
+                </div>
+
+                {endorseError && (
+                  <p className="mt-3 text-xs text-red-300 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+                    {endorseError}
+                  </p>
+                )}
+
+                {selectedStudentApplications.length === 0 ? (
+                  <div className="bg-slate-950 rounded-xl p-5 mt-4 text-sm text-slate-500">
+                    No applications submitted yet.
+                  </div>
+                ) : (
+                  <div className="mt-4 space-y-3">
+                    {selectedStudentApplications.map((application) => {
+                      const key = facultyApplicationKey(application);
+                      const decided =
+                        normalizeStatus(application.status) ===
+                          "shortlisted" ||
+                        normalizeStatus(application.status) === "hired" ||
+                        normalizeStatus(application.status) === "rejected" ||
+                        normalizeStatus(application.status) === "withdrawn";
+
+                      return (
+                        <div
+                          key={key}
+                          className="bg-slate-950 border border-slate-800 rounded-xl p-4"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="font-semibold truncate">
+                                {application.opportunity?.title ||
+                                  "Opportunity"}
+                              </p>
+                              <p className="text-xs text-slate-500 mt-1 truncate">
+                                {application.opportunity?.company ||
+                                  "Company"}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-3 shrink-0">
+                              <span
+                                className={`text-xs px-2.5 py-1 rounded-lg border font-semibold ${statusClassName(
+                                  application.status
+                                )}`}
+                              >
+                                {displayStatus(
+                                  application.status,
+                                  application.faculty_endorsed
+                                )}
+                              </span>
+                            </div>
+                          </div>
+
+                          {!decided && (
+                            <div className="mt-3">
+                              {application.faculty_endorsed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => undoEndorsement(application)}
+                                  disabled={endorseBusy === key}
+                                  className="text-xs text-slate-400 hover:text-white border border-slate-700 hover:border-slate-500 px-3 py-1.5 rounded-lg transition disabled:opacity-50"
+                                >
+                                  {endorseBusy === key
+                                    ? "..."
+                                    : "Undo endorsement"}
+                                </button>
+                              ) : (
+                                <div className="flex flex-wrap gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEndorseNoteOpen(key);
+                                      setEndorseNoteText(
+                                        application.faculty_note || ""
+                                      );
+                                    }}
+                                    disabled={endorseBusy === key}
+                                    className="text-xs px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20 transition disabled:opacity-50"
+                                  >
+                                    Endorse
+                                  </button>
+                                </div>
+                              )}
+
+                              {endorseNoteOpen === key && (
+                                <div className="mt-3 bg-slate-900 border border-slate-700 rounded-xl p-3">
+                                  <p className="text-xs font-semibold text-slate-300">
+                                    Endorse with an optional note
+                                  </p>
+
+                                  <textarea
+                                    value={endorseNoteText}
+                                    onChange={(event) =>
+                                      setEndorseNoteText(event.target.value)
+                                    }
+                                    maxLength={280}
+                                    rows={2}
+                                    placeholder="Your endorsement note (optional)"
+                                    className="w-full mt-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs outline-none focus:border-emerald-500/60 resize-none"
+                                  />
+
+                                  <div className="flex items-center justify-end gap-2 mt-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEndorseNoteOpen(null);
+                                        setEndorseNoteText("");
+                                      }}
+                                      className="text-xs px-3 py-1.5 rounded-lg text-slate-400 hover:text-white"
+                                    >
+                                      Cancel
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        endorseApplication(
+                                          application,
+                                          endorseNoteText.trim()
+                                            .slice(0, 280) || null
+                                        )
+                                      }
+                                      disabled={endorseBusy === key}
+                                      className="text-xs px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold disabled:opacity-50"
+                                    >
+                                      {endorseBusy === key
+                                        ? "Saving..."
+                                        : "Confirm endorsement"}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </section>
         )}
@@ -883,5 +1210,6 @@ export default function FacultyPage() {
         </section>
       </div>
     </main>
+    </RoleGate>
   );
 }

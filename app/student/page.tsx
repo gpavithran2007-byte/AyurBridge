@@ -1,7 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import AssessmentModal from "./assessments/AssessmentModal";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   GraduationCap,
   BriefcaseBusiness,
@@ -17,9 +16,30 @@ import {
   LogOut,
   Target,
   Award,
+  Bookmark,
+  BookmarkCheck,
+  Search,
+  ChevronRight,
+  Clock3,
+  X,
+  Menu,
+  Sparkles,
+  Send,
+  Eye,
+  PartyPopper,
+  CircleX,
 } from "lucide-react";
 
 import { supabase } from "../../lib/supabase";
+import RoleGate from "../components/RoleGate";
+import {
+  APPLY_MATCH_THRESHOLD,
+  canWithdraw,
+  displayStatus,
+  normalizeStatus,
+  statusClassName,
+  type ApplicationRecord,
+} from "../../lib/pipeline";
 
 type Skill = {
   id: string;
@@ -52,6 +72,15 @@ type Student = {
   readiness_score?: number | null;
 };
 
+type RecentAssessment = {
+  id: string;
+  skill_id: string | null;
+  assessment_level: string | null;
+  overall_score: number | null;
+  passed: boolean | null;
+  created_at: string | null;
+};
+
 type OpportunitySkillRow = {
   id: string;
   opportunity_id: string;
@@ -70,6 +99,7 @@ type Opportunity = {
   location: string;
   opportunity_type: string;
   description?: string | null;
+  application_deadline: string | null;
   requirements: {
     skillId: string;
     skillName: string;
@@ -123,6 +153,41 @@ function displayLevel(level?: string | null) {
   return normalized.charAt(0).toUpperCase() + normalized.slice(1);
 }
 
+/*
+ * A role whose application_deadline has passed cannot be applied or
+ * re-applied to — the industry partner controls the deadline.
+ */
+function deadlinePassed(
+  opportunity: Pick<Opportunity, "application_deadline">
+) {
+  return Boolean(
+    opportunity.application_deadline &&
+      new Date(opportunity.application_deadline).getTime() < Date.now()
+  );
+}
+
+function formatDeadline(iso: string | null) {
+  if (!iso) return null;
+
+  const date = new Date(iso);
+
+  if (Number.isNaN(date.getTime())) return null;
+
+  const diffMs = date.getTime() - Date.now();
+  const formatted = date.toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+  });
+
+  if (diffMs < 0) return `Closed ${formatted}`;
+
+  const days = Math.ceil(diffMs / 86_400_000);
+
+  if (days <= 1) return "Closes soon";
+
+  return `Closes ${formatted}`;
+}
+
 function getLevelStyle(score: number) {
   if (score >= 85) {
     return "bg-emerald-500/10 text-emerald-400 border-emerald-500/20";
@@ -145,14 +210,62 @@ export default function StudentPage() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [studentSkills, setStudentSkills] = useState<StudentSkill[]>([]);
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
-  const [applications, setApplications] = useState<string[]>([]);
+  const [applications, setApplications] = useState<ApplicationRecord[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [applying, setApplying] = useState<string | null>(null);
+  const [withdrawing, setWithdrawing] = useState<string | null>(null);
+
+  // Saved (bookmarked) opportunities + browse filters.
+  const [savedIds, setSavedIds] = useState<string[]>([]);
+  const [savingOpportunity, setSavingOpportunity] = useState<string | null>(
+    null
+  );
+  const [search, setSearch] = useState("");
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [openOnly, setOpenOnly] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [recentAssessments, setRecentAssessments] = useState<
+    RecentAssessment[]
+  >([]);
+
+  // Tracks the loaded student id so realtime events can be filtered to
+  // this student's applications only.
+  const studentIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     loadStudentData();
+
+    // Recruiter/faculty decisions should appear without a manual refresh.
+    const channel = supabase
+      .channel("student-applications-realtime")
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "applications",
+        },
+        (payload: any) => {
+          const row = payload?.new?.student_id
+            ? payload.new
+            : payload?.old;
+
+          if (
+            row?.student_id &&
+            studentIdRef.current &&
+            row.student_id === studentIdRef.current
+          ) {
+            loadStudentData();
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, []);
 
   async function loadStudentData() {
@@ -231,6 +344,7 @@ export default function StudentPage() {
       }
 
       setStudent(studentData);
+      studentIdRef.current = studentData.id;
 
       // ---------------------------------------------------------
       // 4. LOAD ALL SKILLS
@@ -273,7 +387,7 @@ export default function StudentPage() {
         await supabase
           .from("opportunities")
           .select(
-            "id,title,company,location,opportunity_type,description"
+            "id,title,company,location,opportunity_type,description,application_deadline"
           )
           .order("created_at", { ascending: false });
 
@@ -458,6 +572,8 @@ export default function StudentPage() {
           location: opportunity.location,
           opportunity_type: opportunity.opportunity_type,
           description: opportunity.description,
+          application_deadline:
+            (opportunity as any).application_deadline || null,
           requirements,
           matchScore,
           isQualified,
@@ -471,21 +587,76 @@ export default function StudentPage() {
       // 9. LOAD APPLICATIONS FOR THIS STUDENT
       // ---------------------------------------------------------
 
-      const { data: applicationData, error: applicationError } =
+      let applicationData: ApplicationRecord[] | null = null;
+      const { data: pipelineApplications, error: applicationError } =
         await supabase
           .from("applications")
-          .select("opportunity_id")
+          .select(
+            "opportunity_id,status,faculty_endorsed,faculty_note,recruiter_note,status_updated_at"
+          )
           .eq("student_id", studentData.id);
 
       if (applicationError) {
-        throw applicationError;
+        const { data: basicApplications, error: basicError } =
+          await supabase
+            .from("applications")
+            .select("opportunity_id,status")
+            .eq("student_id", studentData.id);
+
+        if (basicError) {
+          throw basicError;
+        }
+
+        applicationData = basicApplications || [];
+      } else {
+        applicationData = pipelineApplications || [];
       }
 
-      setApplications(
-        (applicationData || []).map(
-          (application) => application.opportunity_id
-        )
-      );
+      setApplications(applicationData);
+
+      // ---------------------------------------------------------
+      // 10. RECENT ASSESSMENT ATTEMPTS (dashboard widget)
+      //     The full history lives on /student/assessments.
+      // ---------------------------------------------------------
+
+      const { data: recentAssessmentData, error: recentAssessmentError } =
+        await supabase
+          .from("assessments")
+          .select(
+            "id,skill_id,assessment_level,overall_score,passed,created_at"
+          )
+          .eq("student_id", studentData.id)
+          .order("created_at", { ascending: false })
+          .limit(5);
+
+      if (recentAssessmentError) {
+        console.warn(
+          "Recent assessments could not be loaded:",
+          recentAssessmentError.message
+        );
+      }
+
+      setRecentAssessments(recentAssessmentData || []);
+
+      // ---------------------------------------------------------
+      // 10. SAVED (BOOKMARKED) OPPORTUNITIES
+      // ---------------------------------------------------------
+
+      const { data: savedData, error: savedError } = await supabase
+        .from("saved_opportunities")
+        .select("opportunity_id")
+        .eq("student_id", studentData.id);
+
+      // Bookmarks are a convenience feature — never block the dashboard
+      // if the table is missing (migration 005 not run yet).
+      if (savedError) {
+        console.warn("Could not load saved opportunities:", savedError);
+        setSavedIds([]);
+      } else {
+        setSavedIds(
+          (savedData || []).map((row) => row.opportunity_id)
+        );
+      }
     } catch (err: any) {
       console.error(err);
 
@@ -557,52 +728,290 @@ export default function StudentPage() {
   // JOBS: HIGHEST MATCH FIRST
   // ---------------------------------------------------------
 
+  /*
+   * Search + type filter + open-only toggle, then rank by match score.
+   * Deadline-closed roles stay visible (greyed badge) unless "Open only"
+   * hides them, so students can still see what they saved or applied to.
+   */
   const sortedOpportunities = useMemo(() => {
-    return [...opportunities].sort(
-      (a, b) => b.matchScore - a.matchScore
+    const query = search.trim().toLowerCase();
+
+    return opportunities
+      .filter((opportunity) => {
+        if (
+          query &&
+          !opportunity.title.toLowerCase().includes(query) &&
+          !opportunity.company.toLowerCase().includes(query) &&
+          !(opportunity.location || "").toLowerCase().includes(query)
+        ) {
+          return false;
+        }
+
+        if (
+          typeFilter !== "all" &&
+          opportunity.opportunity_type !== typeFilter
+        ) {
+          return false;
+        }
+
+        if (openOnly && deadlinePassed(opportunity)) {
+          return false;
+        }
+
+        return true;
+      })
+      .sort((a, b) => b.matchScore - a.matchScore);
+  }, [opportunities, search, typeFilter, openOnly]);
+
+  const savedOpportunities = useMemo(
+    () => opportunities.filter((item) => savedIds.includes(item.id)),
+    [opportunities, savedIds]
+  );
+
+  function applicationForOpportunity(opportunityId: string) {
+    return applications.find(
+      (item) => item.opportunity_id === opportunityId
     );
-  }, [opportunities]);
+  }
 
   // ---------------------------------------------------------
-  // APPLY
+  // MY APPLICATIONS PANEL
   // ---------------------------------------------------------
 
-  async function applyToOpportunity(opportunity: Opportunity) {
-    if (!student) return;
+  const myApplications = useMemo(() => {
+    return applications
+      .map((application) => {
+        const opportunity = opportunities.find(
+          (item) => item.id === application.opportunity_id
+        );
 
-    setApplying(opportunity.id);
-    setError("");
+        return { application, opportunity };
+      })
+      .sort((a, b) => {
+        const aTime = a.application.status_updated_at || "";
+        const bTime = b.application.status_updated_at || "";
+        return bTime.localeCompare(aTime);
+      });
+  }, [applications, opportunities]);
 
-    try {
-      if (applications.includes(opportunity.id)) {
-        return;
-      }
+  // ---------------------------------------------------------
+  // APPLY / RE-APPLY / WITHDRAW
+  // ---------------------------------------------------------
 
-      const { error: insertError } = await supabase
+  /*
+ * Students can apply once their match score reaches the shared
+ * the shared overall-match threshold and every role requirement. An active
+ * application can be withdrawn.
+ * A withdrawn application can be applied to again while the role is open.
+   */
+async function applyToOpportunity(opportunity: Opportunity) {
+  if (!student) return;
+
+  if (
+    opportunity.matchScore < APPLY_MATCH_THRESHOLD ||
+    !opportunity.isQualified
+  ) {
+    setError(
+      `Reach a ${APPLY_MATCH_THRESHOLD}% overall match and satisfy every role requirement to apply.`
+    );
+    return;
+  }
+
+  if (deadlinePassed(opportunity)) {
+    setError("The application deadline for this role has passed.");
+    return;
+  }
+
+  setApplying(opportunity.id);
+  setError("");
+
+  try {
+    const existingApplication = applications.find(
+      (item) => item.opportunity_id === opportunity.id
+    );
+
+    let error;
+
+    if (existingApplication) {
+      // Re-apply to an existing withdrawn application
+      const result = await supabase
+        .from("applications")
+        .update({
+          status: "applied",
+          match_score: opportunity.matchScore,
+          recruiter_note: null,
+          faculty_endorsed: false,
+          faculty_note: null,
+          status_updated_at: new Date().toISOString(),
+        })
+        .eq("student_id", student.id)
+        .eq("opportunity_id", opportunity.id);
+
+      error = result.error;
+    } else {
+      // First-time application
+      const result = await supabase
         .from("applications")
         .insert({
           student_id: student.id,
           opportunity_id: opportunity.id,
           match_score: opportunity.matchScore,
           status: "applied",
+          faculty_endorsed: false,
+          faculty_note: null,
+          recruiter_note: null,
         });
 
-      if (insertError) {
-        throw insertError;
+      error = result.error;
+    }
+
+    if (error) {
+      console.warn("Application error:", error);
+
+      setError(
+        error.message ||
+        error.details ||
+        error.hint ||
+        "Could not submit application."
+      );
+
+      return;
+    }
+
+    // Update the UI immediately
+    setApplications((current) => {
+      const existing = current.find(
+        (item) => item.opportunity_id === opportunity.id
+      );
+
+      if (existing) {
+        return current.map((item) =>
+          item.opportunity_id === opportunity.id
+            ? {
+                ...item,
+                status: "applied",
+                recruiter_note: null,
+                faculty_endorsed: false,
+                faculty_note: null,
+              }
+            : item
+        );
       }
 
-      setApplications((current) => [
+      return [
         ...current,
-        opportunity.id,
-      ]);
+        {
+          opportunity_id: opportunity.id,
+          status: "applied",
+          faculty_endorsed: false,
+          faculty_note: null,
+        },
+      ];
+    });
+
+  } catch (err: any) {
+    console.warn("Unexpected application error:", err);
+
+    setError(
+      err?.message ||
+      err?.details ||
+      err?.hint ||
+      "Something went wrong while submitting your application."
+    );
+  } finally {
+    setApplying(null);
+  }
+}
+
+  async function withdrawApplication(opportunityId: string) {
+    if (!student) return;
+
+    const confirmed = window.confirm(
+      "Withdraw this application? You can apply again later while the role is open."
+    );
+
+    if (!confirmed) return;
+
+    setWithdrawing(opportunityId);
+    setError("");
+    const withdrawnAt = new Date().toISOString();
+
+    try {
+      const { error: updateError } = await supabase
+        .from("applications")
+        .update({
+          status: "withdrawn",
+          status_updated_at: withdrawnAt,
+        })
+        .eq("student_id", student.id)
+        .eq("opportunity_id", opportunityId);
+
+      if (updateError) {
+        throw updateError;
+      }
+
+      setApplications((current) =>
+        current.map((item) =>
+          item.opportunity_id === opportunityId
+            ? {
+                ...item,
+                status: "withdrawn",
+                recruiter_note: null,
+                status_updated_at: withdrawnAt,
+              }
+            : item
+        )
+      );
     } catch (err: any) {
       console.error(err);
 
-      setError(
-        err?.message || "Could not submit application."
-      );
+      setError(err?.message || "Could not withdraw the application.");
     } finally {
-      setApplying(null);
+      setWithdrawing(null);
+    }
+  }
+
+  /*
+   * Bookmark a role (or remove the bookmark). Saved roles show in their
+   * own panel so students can shortlist before applying.
+   */
+  async function toggleSaveRole(opportunityId: string) {
+    if (!student) return;
+
+    const isSaved = savedIds.includes(opportunityId);
+
+    setSavingOpportunity(opportunityId);
+
+    try {
+      if (isSaved) {
+        const { error: deleteError } = await supabase
+          .from("saved_opportunities")
+          .delete()
+          .eq("student_id", student.id)
+          .eq("opportunity_id", opportunityId);
+
+        if (deleteError) throw deleteError;
+
+        setSavedIds((current) =>
+          current.filter((id) => id !== opportunityId)
+        );
+      } else {
+        const { error: insertError } = await supabase
+          .from("saved_opportunities")
+          .insert({
+            student_id: student.id,
+            opportunity_id: opportunityId,
+          });
+
+        if (insertError) throw insertError;
+
+        setSavedIds((current) => [...current, opportunityId]);
+      }
+    } catch (err: any) {
+      console.error(err);
+      setError(err?.message || "Could not update your saved roles.");
+    } finally {
+      setSavingOpportunity(null);
     }
   }
 
@@ -627,7 +1036,8 @@ export default function StudentPage() {
 
   async function logout() {
     await supabase.auth.signOut();
-    window.location.href = "/login";
+    // The unified login lives at "/"; /login just redirects there.
+    window.location.href = "/";
   }
 
   // ---------------------------------------------------------
@@ -675,14 +1085,15 @@ export default function StudentPage() {
   const level = getSkillLevel(readinessScore);
 
   return (
+    <RoleGate allowed={["student"]} portalLabel="student">
     <main className="min-h-screen bg-slate-950 text-slate-100">
 
       {/* =====================================================
           HEADER
       ====================================================== */}
 
-      <header className="sticky top-0 z-20 border-b border-slate-800 bg-slate-950/95 backdrop-blur">
-        <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-xl">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-between">
 
           <div className="flex items-center gap-3">
             <div className="h-10 w-10 rounded-xl bg-emerald-500 flex items-center justify-center">
@@ -691,11 +1102,11 @@ export default function StudentPage() {
 
             <div>
               <h1 className="font-bold text-xl">
-                Ayur<span className="text-emerald-400">Bridge</span>
+                Hire<span className="text-emerald-400">Mesh</span>
               </h1>
 
               <p className="text-[10px] text-slate-500 uppercase tracking-widest">
-                Student Portal • SIH 26044
+                Student Portal
               </p>
             </div>
           </div>
@@ -742,6 +1153,14 @@ export default function StudentPage() {
             </button>
 
             <button
+              type="button"
+              onClick={() => router.push("/student/profile")}
+              className="hover:text-white transition"
+            >
+              Profile
+            </button>
+
+            <button
               onClick={logout}
               className="flex items-center gap-2 text-slate-400 hover:text-red-400"
             >
@@ -750,10 +1169,34 @@ export default function StudentPage() {
             </button>
           </div>
 
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen((value) => !value)}
+            className="md:hidden p-2.5 rounded-xl border border-slate-800 bg-slate-900 text-slate-300"
+            aria-label="Toggle navigation"
+            aria-expanded={mobileNavOpen}
+          >
+            {mobileNavOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
         </div>
+
+        {mobileNavOpen && (
+          <div className="md:hidden border-t border-slate-800 bg-slate-950 px-4 py-3">
+            <div className="grid grid-cols-2 gap-2 text-sm">
+              <button type="button" onClick={() => { setMobileNavOpen(false); router.push("/student"); }} className="text-left px-3 py-2.5 rounded-xl bg-emerald-500/10 text-emerald-400">Dashboard</button>
+              <button type="button" onClick={() => { setMobileNavOpen(false); document.getElementById("my-skills")?.scrollIntoView({ behavior: "smooth" }); }} className="text-left px-3 py-2.5 rounded-xl bg-slate-900 text-slate-300">Skills</button>
+              <button type="button" onClick={() => { setMobileNavOpen(false); goToAssessments(); }} className="text-left px-3 py-2.5 rounded-xl bg-slate-900 text-slate-300">Assessments</button>
+              <button type="button" onClick={() => { setMobileNavOpen(false); router.push("/student/courses"); }} className="text-left px-3 py-2.5 rounded-xl bg-slate-900 text-slate-300">Courses</button>
+              <button type="button" onClick={() => { setMobileNavOpen(false); document.getElementById("jobs")?.scrollIntoView({ behavior: "smooth" }); }} className="text-left px-3 py-2.5 rounded-xl bg-slate-900 text-slate-300">Jobs</button>
+              <button type="button" onClick={() => { setMobileNavOpen(false); document.getElementById("my-applications")?.scrollIntoView({ behavior: "smooth" }); }} className="text-left px-3 py-2.5 rounded-xl bg-slate-900 text-slate-300">Applications</button>
+              <button type="button" onClick={() => { setMobileNavOpen(false); router.push("/student/profile"); }} className="text-left px-3 py-2.5 rounded-xl bg-slate-900 text-slate-300">Profile</button>
+              <button type="button" onClick={logout} className="text-left px-3 py-2.5 rounded-xl bg-red-500/5 text-red-300">Logout</button>
+            </div>
+          </div>
+        )}
       </header>
 
-      <div className="max-w-7xl mx-auto px-6 py-8">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
 
         {/* =====================================================
             ERROR
@@ -764,6 +1207,48 @@ export default function StudentPage() {
             {error}
           </div>
         )}
+
+        {/* =====================================================
+            WELCOME / QUICK ACTIONS
+        ====================================================== */}
+
+        <section className="mb-7">
+          <div className="relative overflow-hidden rounded-3xl border border-slate-800 bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950/20 p-5 sm:p-7">
+            <div className="absolute -right-16 -top-20 h-48 w-48 rounded-full bg-emerald-500/10 blur-3xl" />
+            <div className="relative flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
+              <div>
+                <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.18em] text-emerald-400">
+                  <Sparkles className="h-4 w-4" />
+                  Your career dashboard
+                </div>
+                <h2 className="text-2xl sm:text-3xl font-bold mt-2">
+                  Welcome back, {student?.name?.split(" ")[0] || "Student"} 👋
+                </h2>
+                <p className="text-slate-400 mt-2 max-w-2xl">
+                  Track your skills, discover matched opportunities, and follow every application from one place.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 sm:gap-3 lg:min-w-[330px]">
+                <button type="button" onClick={() => document.getElementById("jobs")?.scrollIntoView({ behavior: "smooth" })} className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3 text-left hover:border-emerald-500/30 transition">
+                  <BriefcaseBusiness className="h-4 w-4 text-emerald-400" />
+                  <p className="text-lg font-bold mt-2">{opportunities.length}</p>
+                  <p className="text-[10px] text-slate-500 uppercase tracking-wider">Roles</p>
+                </button>
+                <button type="button" onClick={() => document.getElementById("my-applications")?.scrollIntoView({ behavior: "smooth" })} className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3 text-left hover:border-cyan-500/30 transition">
+                  <Send className="h-4 w-4 text-cyan-400" />
+                  <p className="text-lg font-bold mt-2">{applications.length}</p>
+                  <p className="text-[10px] text-slate-500 uppercase tracking-wider">Applications</p>
+                </button>
+                <button type="button" onClick={() => goToAssessments()} className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3 text-left hover:border-amber-500/30 transition">
+                  <Award className="h-4 w-4 text-amber-400" />
+                  <p className="text-lg font-bold mt-2">{recentAssessments.length}</p>
+                  <p className="text-[10px] text-slate-500 uppercase tracking-wider">Assessments</p>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
 
         {/* =====================================================
             PROFILE + READINESS
@@ -824,7 +1309,7 @@ export default function StudentPage() {
 
           {/* READINESS */}
 
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6">
+          <div className="group bg-slate-900 border border-slate-800 hover:border-slate-700 rounded-2xl p-5 sm:p-6 shadow-sm hover:shadow-xl hover:shadow-black/10 transition-all duration-200">
 
             <div className="flex items-center justify-between">
               <p className="text-sm text-slate-500">
@@ -1096,17 +1581,59 @@ export default function StudentPage() {
 
           </div>
 
+          {/* Browse filters */}
+          <div className="flex flex-col sm:flex-row gap-3 mb-6">
+            <div className="relative flex-1 sm:max-w-xs">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-500" />
+
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search role, company, location..."
+                className="w-full rounded-xl border border-slate-800 bg-slate-950 pl-9 pr-4 py-2.5 text-sm outline-none focus:border-emerald-500"
+              />
+            </div>
+
+            <select
+              value={typeFilter}
+              onChange={(e) => setTypeFilter(e.target.value)}
+              className="rounded-xl border border-slate-800 bg-slate-950 px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
+            >
+              <option value="all">All types</option>
+              <option value="internship">Internships</option>
+              <option value="job">Full-time jobs</option>
+              <option value="research">Research</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setOpenOnly((value) => !value)}
+              className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition ${
+                openOnly
+                  ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-400"
+                  : "bg-slate-950 border-slate-800 text-slate-400 hover:text-white"
+              }`
+              }
+            >
+              Open only
+            </button>
+          </div>
+
           {sortedOpportunities.length === 0 ? (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center">
 
               <BriefcaseBusiness className="h-8 w-8 text-slate-600 mx-auto" />
 
               <p className="font-semibold mt-3">
-                No opportunities available yet.
+                {search.trim() || typeFilter !== "all" || openOnly
+                  ? "No roles match your search or filters."
+                  : "No opportunities available yet."}
               </p>
 
               <p className="text-sm text-slate-500 mt-1">
-                Industry jobs will appear here automatically when recruiters post them.
+                {search.trim() || typeFilter !== "all" || openOnly
+                  ? "Try widening your filters."
+                  : "Industry jobs will appear here automatically when recruiters post them."}
               </p>
 
             </div>
@@ -1136,6 +1663,18 @@ export default function StudentPage() {
                         <span className="text-xs px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400">
                           {opportunity.location}
                         </span>
+
+                        {opportunity.application_deadline && (
+                          <span
+                            className={`text-xs px-2.5 py-1 rounded-lg border ${
+                              deadlinePassed(opportunity)
+                                ? "bg-red-500/10 text-red-400 border-red-500/20"
+                                : "bg-amber-500/10 text-amber-400 border-amber-500/20"
+                            }`}
+                          >
+                            {formatDeadline(opportunity.application_deadline)}
+                          </span>
+                        )}
 
                       </div>
 
@@ -1247,12 +1786,37 @@ export default function StudentPage() {
 
                     <div className="lg:w-48 flex flex-col items-center lg:border-l lg:border-slate-800 lg:pl-6">
 
+                      <button
+                        type="button"
+                        onClick={() => toggleSaveRole(opportunity.id)}
+                        disabled={savingOpportunity === opportunity.id}
+                        title={
+                          savedIds.includes(opportunity.id)
+                            ? "Remove from saved"
+                            : "Save for later"
+                        }
+                        className={`self-end p-2 rounded-xl border transition disabled:opacity-50 ${
+                          savedIds.includes(opportunity.id)
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-400"
+                            : "border-slate-800 bg-slate-950 text-slate-500 hover:text-emerald-400"
+                        }`}
+                      >
+                        {savedIds.includes(opportunity.id) ? (
+                          <BookmarkCheck className="h-4 w-4" />
+                        ) : (
+                          <Bookmark className="h-4 w-4" />
+                        )}
+                      </button>
+
                       <p className="text-4xl font-bold text-emerald-400">
                         {opportunity.matchScore}%
                       </p>
 
                       <p className="text-[11px] uppercase tracking-widest text-slate-500 mt-1">
                         Skill Match
+                      </p>
+                      <p className="text-[11px] text-slate-600 mt-1">
+                        Based on your current skills
                       </p>
 
                       <p
@@ -1283,80 +1847,200 @@ export default function StudentPage() {
                         />
                       </div>
 
-                      {applications.includes(
-                        opportunity.id
-                      ) ? (
+                     {(() => {
+  const application = applicationForOpportunity(opportunity.id);
+  const status = normalizeStatus(application?.status);
 
-                        <button
-                          disabled
-                          className="w-full mt-5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 py-3 rounded-xl font-bold"
-                        >
-                          ✓ Applied
-                        </button>
+  // No application yet
+  if (!application) {
+    if (deadlinePassed(opportunity)) {
+      return (
+        <div className="w-full mt-5 py-3 rounded-xl text-center text-sm font-semibold text-slate-500 bg-slate-950 border border-slate-800">
+          Applications closed
+        </div>
+      );
+    }
 
-                      ) : opportunity.isQualified ? (
+    if (
+      opportunity.matchScore >= APPLY_MATCH_THRESHOLD &&
+      opportunity.isQualified
+    ) {
+      return (
+        <button
+          type="button"
+          onClick={() => applyToOpportunity(opportunity)}
+          disabled={applying === opportunity.id}
+          className="w-full mt-5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 py-3 rounded-xl font-bold transition"
+        >
+          {applying === opportunity.id ? "Applying..." : "Apply"}
+        </button>
+      );
+    }
 
-                        <button
-                          onClick={() =>
-                            applyToOpportunity(opportunity)
-                          }
-                          disabled={
-                            applying === opportunity.id
-                          }
-                          className="w-full mt-5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 py-3 rounded-xl font-bold"
-                        >
-                          {applying === opportunity.id
-                            ? "Applying..."
-                            : "Apply Now"}
-                        </button>
+    if (opportunity.upgradeRequired) {
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            const upgradeRequirement = opportunity.requirements.find(
+              (requirement) =>
+                !requirement.levelMet && requirement.levelGap > 0
+            );
 
-                      ) : opportunity.upgradeRequired ? (
+            goToAssessments(upgradeRequirement?.skillName);
+          }}
+          className="w-full mt-5 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 py-3 rounded-xl font-bold"
+        >
+          Upgrade Skill
+          <span className="block text-[10px] font-normal mt-1 opacity-80">
+            Take the required-level assessment
+          </span>
+        </button>
+      );
+    }
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const upgradeRequirement =
-                              opportunity.requirements.find(
-                                (requirement) =>
-                                  !requirement.levelMet &&
-                                  requirement.levelGap > 0
-                              );
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          const gapRequirement = opportunity.requirements.find(
+            (requirement) => !requirement.scoreMet
+          );
 
-                            goToAssessments(
-                              upgradeRequirement?.skillName
-                            );
-                          }}
-                          className="w-full mt-5 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 py-3 rounded-xl font-bold"
-                        >
-                          Upgrade Skill
-                          <span className="block text-[10px] font-normal mt-1 opacity-80">
-                            Take the required-level assessment
-                          </span>
-                        </button>
+          goToAssessments(gapRequirement?.skillName);
+        }}
+        className="w-full mt-5 bg-slate-800 hover:bg-emerald-500/10 hover:text-emerald-300 border border-slate-700 py-3 rounded-xl font-bold"
+      >
+        Improve Skill
+      </button>
+    );
+  }
 
-                      ) : (
+  // Withdrawn → can apply again
+  if (status === "withdrawn") {
+    return (
+      <div className="w-full mt-5">
+        <div className="w-full py-2.5 rounded-xl text-xs font-semibold text-slate-400 bg-slate-950 border border-slate-800 text-center mb-2">
+          Application withdrawn
+        </div>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const gapRequirement =
-                              opportunity.requirements.find(
-                                (requirement) =>
-                                  !requirement.scoreMet
-                              );
+        {!deadlinePassed(opportunity) &&
+        opportunity.matchScore >= APPLY_MATCH_THRESHOLD &&
+        opportunity.isQualified ? (
+          <button
+            type="button"
+            onClick={() => applyToOpportunity(opportunity)}
+            disabled={applying === opportunity.id}
+            className="w-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 py-3 rounded-xl font-bold transition"
+          >
+            {applying === opportunity.id ? "Applying..." : "Apply"}
+          </button>
+        ) : (
+          <p className="text-[11px] text-amber-400 bg-amber-500/5 border border-amber-500/20 rounded-xl px-3 py-2 text-center">
+            {deadlinePassed(opportunity)
+              ? "Applications closed — the deadline has passed"
+                : `Reach a ${APPLY_MATCH_THRESHOLD}% overall match and satisfy every role requirement to apply.`}
+          </p>
+        )}
+      </div>
+    );
+  }
 
-                            goToAssessments(
-                              gapRequirement?.skillName
-                            );
-                          }}
-                          className="w-full mt-5 bg-slate-800 hover:bg-emerald-500/10 hover:text-emerald-300 border border-slate-700 py-3 rounded-xl font-bold"
-                        >
-                          Improve Skill
-                        </button>
+  // Active application
+  if (status === "applied" || status === "mentor_endorsed") {
+    return (
+      <div className="w-full mt-5">
+        <div
+          className={`w-full py-3 rounded-xl font-bold text-center border ${statusClassName(
+            application.status
+          )}`}
+        >
+          {status === "mentor_endorsed" ? "✓ Faculty Endorsed" : "✓ Application submitted"}
+        </div>
+        <div className="flex items-center justify-center gap-2 mt-2 text-[11px] text-slate-500">
+          <Clock3 className="h-3.5 w-3.5" />
+          Waiting for the industry partner's decision
+        </div>
 
-                      )}
+        <button
+          type="button"
+          onClick={() => withdrawApplication(opportunity.id)}
+          disabled={withdrawing === opportunity.id}
+          className="w-full mt-2 bg-slate-800/60 hover:bg-red-500/10 hover:text-red-300 border border-slate-700 text-slate-400 py-2.5 rounded-xl text-xs font-semibold transition disabled:opacity-50"
+        >
+          {withdrawing === opportunity.id ? "Withdrawing..." : "Withdraw"}
+        </button>
+      </div>
+    );
+  }    // Recruiter decision
+return (
+  <div className="w-full mt-5">
+    <div
+      className={`w-full rounded-2xl border p-4 ${
+        status === "hired"
+          ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+          : status === "shortlisted"
+            ? "bg-cyan-500/10 text-cyan-300 border-cyan-500/30"
+            : "bg-red-500/10 text-red-300 border-red-500/30"
+      }`}
+    >
+      <div className="flex items-start gap-3">
+        <div className={`h-9 w-9 shrink-0 rounded-xl flex items-center justify-center ${
+          status === "hired"
+            ? "bg-emerald-500/15"
+            : status === "shortlisted"
+              ? "bg-cyan-500/15"
+              : "bg-red-500/15"
+        }`}>
+          {status === "hired" ? (
+            <PartyPopper className="h-5 w-5" />
+          ) : status === "shortlisted" ? (
+            <Eye className="h-5 w-5" />
+          ) : (
+            <CircleX className="h-5 w-5" />
+          )}
+        </div>
+        <div className="min-w-0">
+          <p className="font-bold">
+            {status === "hired"
+              ? "🎉 Congratulations — you got the role!"
+              : status === "shortlisted"
+                ? "🥳 You’ve been shortlisted!"
+                : "Application update"}
+          </p>
+          <p className="text-[11px] opacity-75 mt-1">
+            {status === "hired"
+              ? "The industry partner has selected you for this opportunity."
+              : status === "shortlisted"
+                ? "Great news — the industry partner has shortlisted your application."
+                : "The industry partner has completed their review of your application."}
+          </p>
+        </div>
+      </div>
 
-                    </div>
+      {application.recruiter_note &&
+        (status === "shortlisted" ||
+          status === "hired" ||
+          status === "rejected") && (
+        <div className="mt-3 rounded-xl bg-slate-950/60 border border-white/5 px-3 py-2.5 text-[11px] leading-relaxed">
+          <span className="text-slate-500 font-semibold">Recruiter note:</span>{" "}
+          <span className="text-slate-300">{application.recruiter_note}</span>
+        </div>
+      )}
+
+      {application.status_updated_at && (
+        <p className="mt-2 text-[10px] opacity-60">
+          Decision updated {new Date(application.status_updated_at).toLocaleString()}
+        </p>
+      )}
+    </div>
+  </div>
+);
+})()}
+
+                        </div>
+
+                      
 
                   </div>
 
@@ -1369,10 +2053,314 @@ export default function StudentPage() {
         </section>
 
         {/* =====================================================
+            SAVED ROLES
+        ====================================================== */}
+
+        <section id="saved-roles" className="mb-10">
+
+          <div className="flex items-end justify-between mb-5">
+            <div>
+              <h3 className="text-2xl font-bold">
+                Saved Roles
+              </h3>
+
+              <p className="text-sm text-slate-500 mt-1">
+                Bookmarked opportunities you can come back to.
+              </p>
+            </div>
+
+            <span className="text-sm text-slate-500">
+              {savedOpportunities.length} saved
+            </span>
+          </div>
+
+          {savedOpportunities.length === 0 ? (
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center">
+              <Bookmark className="h-8 w-8 text-slate-600 mx-auto" />
+
+              <p className="font-semibold mt-3">
+                No saved roles yet.
+              </p>
+
+              <p className="text-sm text-slate-500 mt-1">
+                Tap the bookmark icon on any role to save it for later.
+              </p>
+            </div>
+          ) : (
+            <div className="grid md:grid-cols-2 gap-3">
+              {savedOpportunities.map((opportunity) => (
+                <div
+                  key={opportunity.id}
+                  className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex items-center justify-between gap-4"
+                >
+                  <div className="min-w-0">
+                    <p className="font-semibold truncate">
+                      {opportunity.title}
+                    </p>
+
+                    <p className="text-xs text-slate-500 mt-1 truncate">
+                      {opportunity.company} • {opportunity.matchScore}% match
+                      {deadlinePassed(opportunity) ? " • Closed" : ""}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        document
+                          .getElementById("jobs")
+                          ?.scrollIntoView({ behavior: "smooth" })
+                      }
+                      className="text-xs bg-slate-800 hover:bg-slate-700 px-3 py-2 rounded-xl font-semibold"
+                    >
+                      View
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => toggleSaveRole(opportunity.id)}
+                      disabled={savingOpportunity === opportunity.id}
+                      title="Remove from saved"
+                      className="p-2 rounded-xl text-slate-500 hover:text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                    >
+                      <BookmarkCheck className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+        </section>
+
+        {/* =====================================================
+            MY APPLICATIONS
+        ====================================================== */}
+
+        <section id="my-applications" className="mb-10">
+
+          <div className="flex items-end justify-between mb-5">
+            <div>
+              <h3 className="text-2xl font-bold">
+                My Applications
+              </h3>
+
+              <p className="text-sm text-slate-500 mt-1">
+                Live pipeline status for every role you applied to.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 mt-3 text-[10px] uppercase tracking-wider">
+                <span className="px-2 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-500">Applied</span>
+                <ChevronRight className="h-3 w-3 text-slate-700" />
+                <span className="px-2 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-500">Review</span>
+                <ChevronRight className="h-3 w-3 text-slate-700" />
+                <span className="px-2 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-500">Shortlist</span>
+                <ChevronRight className="h-3 w-3 text-slate-700" />
+                <span className="px-2 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-500">Hire</span>
+              </div>
+            </div>
+
+            <span className="text-sm text-slate-500">
+              {myApplications.length} application
+              {myApplications.length === 1 ? "" : "s"}
+            </span>
+          </div>
+
+          {myApplications.length === 0 ? (
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center">
+              <BriefcaseBusiness className="h-8 w-8 text-slate-600 mx-auto" />
+
+              <p className="font-semibold mt-3">
+                No applications yet.
+              </p>
+
+              <p className="text-sm text-slate-500 mt-1">
+                Reach an 80% match on a role and apply —
+                it will show up here.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {myApplications.map(({ application, opportunity }) => (
+                <div
+                  key={application.opportunity_id}
+                  className={`bg-slate-900 border rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 transition ${
+                    normalizeStatus(application.status) === "hired"
+                      ? "border-emerald-500/30 shadow-lg shadow-emerald-950/20"
+                      : normalizeStatus(application.status) === "shortlisted"
+                        ? "border-cyan-500/25"
+                        : normalizeStatus(application.status) === "rejected"
+                          ? "border-red-500/20"
+                          : "border-slate-800 hover:border-slate-700"
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <h4 className="font-bold truncate">
+                      {opportunity?.title || "Opportunity"}
+                    </h4>
+                    <p className="text-sm text-slate-500 mt-1 truncate">
+                      {opportunity?.company || "Company"}
+                      {opportunity
+                        ? ` • ${opportunity.location}`
+                        : ""}
+                    </p>
+
+                    {application.recruiter_note &&
+                      (normalizeStatus(application.status) === "shortlisted" ||
+                        normalizeStatus(application.status) === "hired" ||
+                        normalizeStatus(application.status) === "rejected") && (
+                        <p className="mt-2 text-xs text-slate-400 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                          <span className="text-slate-500">
+                            Recruiter note:{" "}
+                          </span>
+                          {application.recruiter_note}
+                        </p>
+                      )}
+                  </div>
+
+                  <div className="flex items-center gap-3 shrink-0">
+                    <div className="text-right">
+                      <p className="text-lg font-bold text-emerald-400">
+                        {opportunity?.matchScore ?? "—"}%
+                      </p>
+                      <p className="text-[10px] text-slate-500 uppercase tracking-widest">
+                        Match
+                      </p>
+                    </div>
+
+                    <span
+                      className={`text-xs px-3 py-1.5 rounded-lg border font-semibold ${statusClassName(
+                        application.status
+                      )}`}
+                    >
+                      {displayStatus(
+                        application.status,
+                        application.faculty_endorsed
+                      )}
+                    </span>
+
+                    {canWithdraw(application.status) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          withdrawApplication(application.opportunity_id)
+                        }
+                        disabled={
+                          withdrawing === application.opportunity_id
+                        }
+                        className="text-xs text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 px-3 py-2 rounded-lg transition disabled:opacity-50"
+                      >
+                        {withdrawing === application.opportunity_id
+                          ? "..."
+                          : "Withdraw"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+        </section>
+
+        {/* =====================================================
+            RECENT ASSESSMENTS
+        ====================================================== */}
+
+        <section className="mb-10">
+
+          <div className="flex items-end justify-between mb-5">
+            <div>
+              <h3 className="text-2xl font-bold">
+                Recent Assessments
+              </h3>
+
+              <p className="text-sm text-slate-500 mt-1">
+                Your latest skill verification attempts.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => router.push("/student/assessments")}
+              className="text-sm text-emerald-400 hover:text-emerald-300 font-semibold"
+            >
+              View all →
+            </button>
+          </div>
+
+          {recentAssessments.length === 0 ? (
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center">
+              <Award className="h-8 w-8 text-slate-600 mx-auto" />
+
+              <p className="font-semibold mt-3">
+                No assessments taken yet.
+              </p>
+
+              <button
+                type="button"
+                onClick={() => goToAssessments()}
+                className="mt-4 px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl font-bold text-sm"
+              >
+                Take your first assessment
+              </button>
+            </div>
+          ) : (
+            <div className="grid md:grid-cols-2 lg:grid-cols-5 gap-4">
+              {recentAssessments.map((assessment) => {
+                const skill = skills.find(
+                  (item) => item.id === assessment.skill_id
+                );
+
+                return (
+                  <div
+                    key={assessment.id}
+                    className="bg-slate-900 border border-slate-800 rounded-2xl p-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span
+                        className={`text-[10px] px-2 py-1 rounded-md border font-semibold ${
+                          assessment.passed
+                            ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                            : "bg-red-500/10 text-red-400 border-red-500/20"
+                        }`}
+                      >
+                        {assessment.passed ? "Passed" : "Failed"}
+                      </span>
+
+                      <span className="text-lg font-bold">
+                        {assessment.overall_score ?? 0}%
+                      </span>
+                    </div>
+
+                    <p className="font-semibold text-sm mt-3 truncate">
+                      {skill?.name || "Skill"}
+                    </p>
+
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      {assessment.assessment_level
+                        ? assessment.assessment_level.charAt(0).toUpperCase() +
+                          assessment.assessment_level.slice(1)
+                        : ""}
+                      {assessment.created_at
+                        ? ` • ${new Date(
+                            assessment.created_at
+                          ).toLocaleDateString()}`
+                        : ""}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+        </section>
+
+        {/* =====================================================
             LEARNING
         ====================================================== */}
 
-        <section id="learning">
+        <section id="learning" className="pb-8">
 
           <div className="mb-5">
             <h3 className="text-2xl font-bold">
@@ -1432,5 +2420,6 @@ export default function StudentPage() {
 
       </div>
     </main>
+    </RoleGate>
   );
 }

@@ -60,7 +60,9 @@ export default function Home() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
+  const [info, setInfo] = useState("");
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isSendingReset, setIsSendingReset] = useState(false);
 
   const selectedRoleData = roles.find(
     (role) => role.id === selectedRole
@@ -115,9 +117,7 @@ export default function Home() {
        *
        * This means:
        *
-       * aarav@ayurbridge.demo  → Aarav's Student portal
-       * rahul@ayurbridge.demo  → Rahul's Student portal
-       * ananya@ayurbridge.demo → Ananya's Student portal
+       * Demo student emails still map through the students table.
        * ============================================================
        */
 
@@ -129,12 +129,14 @@ export default function Home() {
        * ------------------------------------------------------------
        */
 
+      // Quote the email so commas/parentheses in an address cannot
+      // break the .or() filter expression.
       const { data: student, error: studentLookupError } =
         await supabase
           .from("students")
           .select("id, user_id, email")
           .or(
-            `user_id.eq.${user.id},email.eq.${userEmail}`
+            `user_id.eq.${user.id},email.eq."${userEmail}"`
           )
           .maybeSingle();
 
@@ -176,12 +178,8 @@ export default function Home() {
        * ============================================================
        * 4. DEMO ACCOUNT FALLBACK
        *
-       * This keeps the original four demo accounts working:
-       *
-       * student@ayurbridge.demo
-       * faculty@ayurbridge.demo
-       * industry@ayurbridge.demo
-       * admin@ayurbridge.demo
+       * Demo accounts still work when the email local-part is
+       * student, faculty, industry, or admin.
        *
        * IMPORTANT:
        * We only use this if the database/metadata didn't identify
@@ -215,7 +213,7 @@ export default function Home() {
         await supabase.auth.signOut();
 
         setError(
-          "Your account is authenticated but is not linked to an AyurBridge portal."
+          "Your account is authenticated but is not linked to a HireMesh portal."
         );
 
         setIsLoggingIn(false);
@@ -288,14 +286,14 @@ export default function Home() {
             <div>
 
               <h1 className="font-bold text-xl tracking-tight">
-                Ayur
+                Hire
                 <span className="text-emerald-400">
-                  Bridge
+                  Mesh
                 </span>
               </h1>
 
               <p className="text-[10px] text-slate-500 uppercase tracking-widest">
-                SIH 26044 • Ministry of Ayush
+                Campus • Industry • Mentors
               </p>
 
             </div>
@@ -332,7 +330,7 @@ export default function Home() {
 
               <Sparkles className="h-3.5 w-3.5" />
 
-              AI-Powered Academia–Industry Platform
+              Skill-verified campus hiring platform
 
             </div>
 
@@ -348,9 +346,9 @@ export default function Home() {
 
             <p className="mt-6 max-w-xl text-slate-400 leading-relaxed text-base">
 
-              AyurBridge connects students, academicians, industry
-              partners and institutions through intelligent skill
-              mapping, career pathways and industry collaboration.
+              HireMesh connects students, college mentors, and
+              industry recruiters through verified skills, career
+              pathways, and a live hiring pipeline.
 
             </p>
 
@@ -421,7 +419,7 @@ export default function Home() {
                 </p>
 
                 <h2 className="text-2xl font-bold text-white">
-                  Welcome to AyurBridge
+                  Welcome to HireMesh
                 </h2>
 
                 <p className="text-sm text-slate-400 mt-1">
@@ -448,6 +446,7 @@ export default function Home() {
                     <button
                       key={role.id}
                       type="button"
+                      suppressHydrationWarning
                       onClick={() => {
                         setSelectedRole(role.id);
                         setError("");
@@ -527,6 +526,7 @@ export default function Home() {
                   </label>
 
                   <input
+                    suppressHydrationWarning
                     type="email"
                     value={email}
                     onChange={(e) =>
@@ -550,9 +550,55 @@ export default function Home() {
 
                     <button
                       type="button"
-                      className="text-[11px] text-emerald-400 hover:text-emerald-300"
+                      suppressHydrationWarning
+                      disabled={isSendingReset}
+                      onClick={async () => {
+                        if (!email.trim()) {
+                          setError(
+                            "Enter your email above first, then click Forgot password."
+                          );
+                          return;
+                        }
+
+                        setError("");
+                        setInfo("");
+                        setIsSendingReset(true);
+
+                        try {
+                          const { error: resetError } =
+                            await supabase.auth.resetPasswordForEmail(
+                              email.trim(),
+                              {
+                                redirectTo:
+                                  typeof window !== "undefined"
+                                    ? `${window.location.origin}/login`
+                                    : undefined,
+                              }
+                            );
+
+                          if (resetError) {
+                            setError(
+                              resetError.message ||
+                                "Could not send the reset email."
+                            );
+                          } else {
+                            setInfo(
+                              "Password reset email sent. Check your inbox."
+                            );
+                          }
+                        } catch {
+                          setError(
+                            "Could not send the reset email. Try again."
+                          );
+                        } finally {
+                          setIsSendingReset(false);
+                        }
+                      }}
+                      className="text-[11px] text-emerald-400 hover:text-emerald-300 disabled:opacity-50"
                     >
-                      Forgot password?
+                      {isSendingReset
+                        ? "Sending..."
+                        : "Forgot password?"}
                     </button>
 
                   </div>
@@ -560,6 +606,7 @@ export default function Home() {
                   <div className="relative mt-2">
 
                     <input
+                      suppressHydrationWarning
                       type={
                         showPassword
                           ? "text"
@@ -575,6 +622,7 @@ export default function Home() {
 
                     <button
                       type="button"
+                      suppressHydrationWarning
                       onClick={() =>
                         setShowPassword(
                           !showPassword
@@ -593,10 +641,8 @@ export default function Home() {
 
                   </div>
 
-                </div>
-
-                {/* ==================================================
-                    ERROR
+                </div>                {/* ==================================================
+                    ERROR / INFO
                     ================================================== */}
 
                 {error && (
@@ -606,7 +652,15 @@ export default function Home() {
                     {error}
 
                   </div>
+                )}
 
+                {info && (
+
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-300">
+
+                    {info}
+
+                  </div>
                 )}
 
                 {/* ==================================================
@@ -615,6 +669,7 @@ export default function Home() {
 
                 <button
                   type="submit"
+                  suppressHydrationWarning
                   disabled={isLoggingIn}
                   className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 disabled:cursor-not-allowed text-slate-950 font-bold text-sm py-3.5 transition-all hover:shadow-lg hover:shadow-emerald-500/10"
                 >
@@ -638,7 +693,7 @@ export default function Home() {
                   ==================================================== */}
 
               <p className="text-center text-[11px] text-slate-600 mt-6">
-                Secure institutional access • AyurBridge SIH 26044
+                Secure campus access • HireMesh
               </p>
 
             </div>
